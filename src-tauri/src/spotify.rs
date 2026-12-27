@@ -9,16 +9,11 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex,
+        Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{
-    webview::{PageLoadEvent, WebviewWindowBuilder},
-    AppHandle, Manager, WebviewUrl,
-};
-use tauri_plugin_opener::OpenerExt;
 use url::Url;
 use uuid::Uuid;
 
@@ -103,277 +98,7 @@ impl SpotifyState {
     }
 }
 
-pub async fn login(app: &AppHandle, state: &SpotifyState, store: &Store) -> Result<Value, String> {
-    const CALLBACK_PORT: u16 = 43858;
-
-    let callback_state = Uuid::new_v4().to_string();
-    let callback_path = format!("/tunerust-spotify-{}", Uuid::new_v4().simple());
-    let callback_url = format!("http://127.0.0.1:{CALLBACK_PORT}{callback_path}");
-    let serialized_callback_url = serde_json::to_string(&callback_url)
-        .map_err(|error| format!("Could not prepare Spotify sign-in: {error}"))?;
-    let serialized_state = serde_json::to_string(&callback_state)
-        .map_err(|error| format!("Could not prepare Spotify sign-in: {error}"))?;
-    let script = r#"
-      (() => {
-        if (window.location.hostname !== "open.spotify.com" || window.__tunerustSpotifyAuthStarted) return;
-        window.__tunerustSpotifyAuthStarted = true;
-        let completed = false;
-        let lastDiagnostic = null;
-        const originalFetch = window.fetch.bind(window);
-        const finish = (result) => {
-          if (completed) return;
-          completed = true;
-          const callback = new URL(__CALLBACK_URL__);
-          callback.hash = new URLSearchParams({
-            state: __CALLBACK_STATE__,
-            result: JSON.stringify(result)
-          }).toString();
-          window.location.replace(callback.toString());
-        };
-        const acceptSuccessfulRequest = async (token, source, status, requestUrl, readProfile) => {
-          if (completed || typeof token !== "string" || token.length < 30) return;
-          if (status < 200 || status >= 300) {
-            lastDiagnostic = `${requestUrl} returned HTTP ${status} while using the captured token`;
-            return;
-          }
-          let user = { id: "spotify_web_player", displayName: "Spotify User" };
-          try {
-            const url = new URL(requestUrl, window.location.href);
-            if (
-              url.origin === "https://api.spotify.com"
-              && url.pathname === "/v1/me"
-              && readProfile
-            ) {
-              const profile = await readProfile();
-              if (profile.id) {
-                user = {
-                  id: profile.id,
-                  displayName: profile.display_name || profile.id,
-                  avatarUrl: profile.images && profile.images[0] && profile.images[0].url,
-                  product: profile.product
-                };
-              }
-            }
-          } catch {
-            // A successful authenticated request is sufficient; profile data is optional.
-          }
-          finish({
-            accessToken: token,
-            expiresAt: Date.now() + 3600000,
-            user,
-            source
-          });
-        };
-
-        const spotifyCredentialRequestUrl = (value) => {
-          try {
-            const url = new URL(value, window.location.href);
-            return (
-              (url.origin === "https://api.spotify.com" && url.pathname.startsWith("/v1/"))
-              || url.origin === "https://spclient.wg.spotify.com"
-            );
-          } catch {
-            return false;
-          }
-        };
-        const bearerFromHeaders = (input, init) => {
-          try {
-            const headers = new Headers(input instanceof Request ? input.headers : undefined);
-            if (init && init.headers) {
-              new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-            }
-            const authorization = headers.get("authorization") || "";
-            return authorization.startsWith("Bearer ") ? authorization.slice(7) : null;
-          } catch {
-            return null;
-          }
-        };
-
-        window.fetch = function(input, init) {
-          const url = typeof input === "string" ? input : input && input.url;
-          const token = bearerFromHeaders(input, init);
-          if (window.location.hostname === "open.spotify.com" && spotifyCredentialRequestUrl(url) && token) {
-            return originalFetch(input, init).then((response) => {
-              void acceptSuccessfulRequest(
-                token,
-                "a Spotify browser API request",
-                response.status,
-                url,
-                () => response.clone().json()
-              );
-              return response;
-            });
-          }
-          return originalFetch(input, init);
-        };
-
-        const xhrDetails = new WeakMap();
-        const originalXhrOpen = XMLHttpRequest.prototype.open;
-        const originalXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-        const originalXhrSend = XMLHttpRequest.prototype.send;
-        XMLHttpRequest.prototype.open = function(method, url, ...args) {
-          xhrDetails.set(this, { url: String(url), authorization: null });
-          return originalXhrOpen.call(this, method, url, ...args);
-        };
-        XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
-          const details = xhrDetails.get(this);
-          if (details && String(name).toLowerCase() === "authorization") {
-            details.authorization = String(value);
-          }
-          return originalXhrSetHeader.call(this, name, value);
-        };
-        XMLHttpRequest.prototype.send = function(...args) {
-          const details = xhrDetails.get(this);
-          if (
-            window.location.hostname === "open.spotify.com"
-            && details
-            && spotifyCredentialRequestUrl(details.url)
-            && details.authorization
-            && details.authorization.startsWith("Bearer ")
-          ) {
-            const token = details.authorization.slice(7);
-            const requestUrl = details.url;
-            this.addEventListener("loadend", () => {
-              void acceptSuccessfulRequest(
-                token,
-                "a Spotify browser API request",
-                this.status,
-                requestUrl
-              );
-            }, { once: true });
-          }
-          return originalXhrSend.apply(this, args);
-        };
-
-        (async () => {
-          try {
-            const response = await originalFetch(
-              "/get_access_token?reason=transport&productType=web_player",
-              { credentials: "same-origin" }
-            );
-            const body = await response.text();
-            const contentType = response.headers.get("content-type") || "unknown";
-            if (!response.ok) {
-              lastDiagnostic = `GET /get_access_token returned HTTP ${response.status} (${contentType})`;
-              return;
-            }
-            const tokenPayload = JSON.parse(body);
-            if (tokenPayload.accessToken && tokenPayload.isAnonymous === false) {
-              lastDiagnostic = "Web Player returned a token; waiting for a successful authenticated Spotify API request";
-            } else {
-              lastDiagnostic = "The Web Player returned no signed-in access token";
-            }
-          } catch (error) {
-            lastDiagnostic = `Web Player token check failed: ${String(error)}`;
-          }
-        })();
-
-        setTimeout(() => {
-          if (completed) return;
-          const detail = lastDiagnostic ? ` Last token check: ${lastDiagnostic}.` : "";
-          finish({
-            error: `Spotify sign-in timed out before a Spotify API token could be verified. If your playlists are visible, open one in the Spotify window while TuneRust is waiting.${detail}`
-          });
-        }, 170000);
-      })();
-    "#
-    .replace("__CALLBACK_URL__", &serialized_callback_url)
-    .replace("__CALLBACK_STATE__", &serialized_state);
-    let auth_url =
-        Url::parse("https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F")
-            .map_err(|error| format!("Could not create Spotify sign-in URL: {error}"))?;
-    let window_label = format!("spotify-auth-{}", Uuid::new_v4().simple());
-    let (sender, receiver) = mpsc::channel::<Result<Value, String>>();
-    let expected_state = callback_state.clone();
-    let expected_path = callback_path.clone();
-    let callback_sender = sender.clone();
-    let script_error_sender = sender.clone();
-    let script_for_load = script.clone();
-    let window =
-        WebviewWindowBuilder::new(app, window_label.clone(), WebviewUrl::External(auth_url))
-            .title("Connect to Spotify")
-            .inner_size(560.0, 760.0)
-            .on_navigation(move |url| {
-                if let Some(result) =
-                    parse_web_player_callback(url, &expected_state, &expected_path, CALLBACK_PORT)
-                {
-                    let _ = callback_sender.send(result);
-                    return false;
-                }
-                true
-            })
-            .on_page_load(move |webview, payload| {
-                if payload.event() == PageLoadEvent::Finished
-                    && payload.url().host_str() == Some("open.spotify.com")
-                {
-                    if let Err(error) = webview.eval(&script_for_load) {
-                        let _ = script_error_sender.send(Err(format!(
-                    "Spotify sign-in failed at stage \"web-player script injection\": {error}"
-                )));
-                    }
-                }
-            })
-            .build()
-            .map_err(|error| format!("Could not open Spotify sign-in window: {error}"))?;
-
-    let app_handle = app.clone();
-    let callback_window_label = window_label;
-    let callback_result = tauri::async_runtime::spawn_blocking(move || {
-        let deadline = Instant::now() + WEB_PLAYER_INTERACTION_TIMEOUT;
-        loop {
-            match receiver.recv_timeout(Duration::from_millis(500)) {
-                Ok(result) => return result,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("Spotify sign-in window closed before completing.".to_string())
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if app_handle
-                        .get_webview_window(&callback_window_label)
-                        .is_none()
-                    {
-                        return Err("Spotify sign-in window was closed.".to_string());
-                    }
-                    if Instant::now() >= deadline {
-                        return Err("Spotify sign-in timed out.".to_string());
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|error| format!("Spotify sign-in callback failed: {error}"))?;
-    let _ = window.close();
-    let callback_result = callback_result?;
-    let access_token = required_text(
-        callback_result.get("accessToken"),
-        "Web Player access token",
-    )?;
-    let expires_at = callback_result
-        .get("expiresAt")
-        .and_then(Value::as_u64)
-        .filter(|expires_at| *expires_at > now_millis())
-        .unwrap_or_else(|| now_millis().saturating_add(3_600_000));
-    let user: SpotifyUser = serde_json::from_value(
-        callback_result
-            .get("user")
-            .cloned()
-            .ok_or_else(|| "Spotify did not return account details.".to_string())?,
-    )
-    .map_err(|error| format!("Spotify account details were invalid: {error}"))?;
-    if user.id.trim().is_empty() {
-        return Err("Spotify did not return an account id.".to_string());
-    }
-    let session = SpotifySession {
-        access_token: Some(access_token),
-        refresh_token: None,
-        sp_dc: None,
-        expires_at: Some(expires_at),
-        user: Some(user.clone()),
-    };
-    save_session(state, store, session)?;
-    Ok(json!({"ok": true, "user": user}))
-}
-
+#[cfg(test)]
 fn parse_web_player_callback(
     url: &Url,
     expected_state: &str,
@@ -421,7 +146,6 @@ fn parse_web_player_callback(
 }
 
 pub async fn login_oauth(
-    app: &AppHandle,
     state: &SpotifyState,
     store: &Store,
 ) -> Result<Value, String> {
@@ -439,11 +163,11 @@ pub async fn login_oauth(
     let cancelled = std::sync::Arc::new(AtomicBool::new(false));
     let callback_cancelled = cancelled.clone();
     let callback_state = expected_state.clone();
-    let callback = tauri::async_runtime::spawn_blocking(move || {
+    let callback = tokio::task::spawn_blocking(move || {
         receive_callback(listener, &callback_state, &callback_cancelled)
     });
 
-    if let Err(error) = app.opener().open_url(auth_url.to_string(), None::<&str>) {
+    if let Err(error) = crate::open_url(auth_url.as_str()) {
         cancelled.store(true, Ordering::Relaxed);
         return Err(format!(
             "Could not open Spotify sign-in in your browser: {error}"
@@ -974,7 +698,7 @@ async fn spotify_graphql(
                 });
             }
             drop(response);
-            tauri::async_runtime::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 thread::sleep(Duration::from_secs(wait_seconds))
             })
             .await

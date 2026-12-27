@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TuneRust
+Comment=Desktop music player
+Exec=tunerust
+Icon=tunerust
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=TuneRust

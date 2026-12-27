@@ -692,6 +692,15 @@ fn find_yt_dlp(resource_dir: &Path) -> Option<PathBuf> {
             .join("bin")
             .join(executable),
     ];
+    if let Ok(executable_path) = std::env::current_exe() {
+        if let Some(directory) = executable_path.parent() {
+            candidates.insert(0, directory.join(executable));
+            candidates.insert(
+                1,
+                directory.join("resources").join("bin").join(executable),
+            );
+        }
+    }
     if let Some(path) = env::var_os("PATH") {
         candidates.extend(env::split_paths(&path).map(|directory| directory.join(executable)));
     }
@@ -719,11 +728,11 @@ fn hidden_command(executable: PathBuf) -> Command {
 
 async fn resolve_with_yt_dlp(video_id: &str, resource_dir: &Path) -> Result<String, String> {
     let executable = find_yt_dlp(resource_dir).ok_or_else(|| {
-        "The bundled yt-dlp helper is missing. Run `npm run dev` or `npm run build` to prepare it."
+        "The bundled yt-dlp helper is missing. Run `python scripts/prepare_ytdlp.py` to prepare it."
             .to_string()
     })?;
     let video_url = format!("https://www.youtube.com/watch?v={video_id}");
-    let output = tauri::async_runtime::spawn_blocking(move || {
+    let output = tokio::task::spawn_blocking(move || {
         hidden_command(executable)
             .args([
                 "--no-playlist",

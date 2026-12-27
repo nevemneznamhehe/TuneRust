@@ -38,6 +38,7 @@ impl Store {
                     state.get_mut("preferences").and_then(Value::as_object_mut)
                 {
                     preferences.remove("listenbrainzToken");
+                    preferences.remove("librefmSessionKey");
                     preferences.remove("spotifyAccessToken");
                     preferences.remove("spotifyRefreshToken");
                     preferences.remove("spotifySpDc");
@@ -82,6 +83,29 @@ impl Store {
             Ok(None)
         } else {
             Ok(Some((username.to_string(), token.to_string())))
+        }
+    }
+
+    pub fn get_librefm_session(&self) -> Result<Option<(String, String)>, String> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| "Library data lock was poisoned".to_string())?;
+        let preferences = data.get("preferences").and_then(Value::as_object);
+        let username = preferences
+            .and_then(|preferences| preferences.get("librefmUsername"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let session_key = preferences
+            .and_then(|preferences| preferences.get("librefmSessionKey"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if username.is_empty() || session_key.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((username.to_string(), session_key.to_string())))
         }
     }
 
@@ -623,6 +647,28 @@ mod tests {
         );
         assert!(reopened.get_state().unwrap()["preferences"]
             .get("listenbrainzToken")
+            .is_none());
+    }
+
+    #[test]
+    fn librefm_session_survives_reopening_without_exposing_its_key_to_the_renderer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library-data.json");
+        let store = Store::open(path.clone()).unwrap();
+        store
+            .save_preferences(&json!({
+                "librefmUsername": "alice",
+                "librefmSessionKey": "private-session-key"
+            }))
+            .unwrap();
+
+        let reopened = Store::open(path).unwrap();
+        assert_eq!(
+            reopened.get_librefm_session().unwrap(),
+            Some(("alice".to_string(), "private-session-key".to_string()))
+        );
+        assert!(reopened.get_state().unwrap()["preferences"]
+            .get("librefmSessionKey")
             .is_none());
     }
 

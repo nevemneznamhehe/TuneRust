@@ -23,7 +23,7 @@ The native desktop app provides:
 * Synced LRCLIB lyrics and SponsorBlock lookups
 * YouTube Music search, home/category feeds, collection drill-down, and stream resolution helpers
 * Podcast search/RSS feeds, Marketplace catalog, and local monthly/yearly listening recaps
-* ListenBrainz user-token connection, Now Playing updates, and scrobbling (free API, no API key or secret required)
+* ListenBrainz user-token connection and Libre.fm account connection, both with Now Playing updates and scrobbling (free services, no API key or secret required)
 * Discord Rich Presence with a persistent IPC connection (build/runtime `DISCORD_CLIENT_ID`)
 * GitHub release update checks
 
@@ -45,6 +45,10 @@ Releases provide a native Windows installer (`.exe`) and a Linux AppImage (`.App
 ### Spotify connection
 
 Saved Spotify sessions from earlier builds remain in `library-data.json` and are read by the native app. Native Spotify OAuth / Web Player sign-in inside the Iced interface is still pending. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
+
+### Scrobbling
+
+TuneRust supports both **ListenBrainz** and **Libre.fm** at the same time. Connect ListenBrainz with your user token from `listenbrainz.org/profile`, or sign in to Libre.fm with your account credentials. Libre.fm only receives a hashed authentication token during sign-in; TuneRust stores the resulting session key locally and never retains your password. Both services receive Now Playing updates and scrobbles after 50% or 4 minutes of a track (tracks must be at least 30 seconds long). No API key or secret is required for either service.
 
 ### Discord Rich Presence
 
@@ -96,6 +100,7 @@ TunerRust/
 │   │   ├── lib.rs             # Module wiring, app entrypoint, and URL opener
 │   │   ├── discord.rs         # Persistent Discord Rich Presence IPC client
 │   │   ├── listenbrainz.rs    # ListenBrainz token auth, Now Playing & scrobbling helpers
+│   │   ├── librefm.rs         # Libre.fm (GNU FM) session auth, Now Playing & scrobbling helpers
 │   │   ├── spotify.rs         # Saved Spotify session, OAuth & GraphQL helpers
 │   │   ├── ytmusic.rs         # YouTube Music InnerTube & yt-dlp resolver
 │   │   ├── library.rs         # Local audio scanner & metadata (lofty)

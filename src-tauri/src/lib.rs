@@ -2,6 +2,7 @@
 
 mod discord;
 mod iced_app;
+mod librefm;
 mod library;
 mod listenbrainz;
 mod lyrics;

@@ -1,6 +1,6 @@
 use crate::{
-    discord, library, listenbrainz, lyrics, marketplace, podcasts, sponsorblock, storage::Store,
-    updates, ytmusic,
+    discord, librefm, library, listenbrainz, lyrics, marketplace, podcasts, sponsorblock,
+    storage::Store, updates, ytmusic,
 };
 use iced::{
     application, border, theme,
@@ -540,7 +540,7 @@ impl Page {
             Self::Library => "Manage local music folders, favorites, and custom playlists.",
             Self::Podcasts => "Discover shows and inspect RSS episode feeds.",
             Self::Marketplace => "Native TuneRust themes and extensions.",
-            Self::Settings => "Theme palette, Discord Rich Presence, ListenBrainz, and updates.",
+            Self::Settings => "Theme palette, Discord Rich Presence, ListenBrainz, Libre.fm, and updates.",
         }
     }
 }
@@ -765,6 +765,11 @@ enum Message {
     ListenBrainzConnect,
     ListenBrainzConnectResult(Result<Value, String>),
     ListenBrainzLogout,
+    LibreFmUserChanged(String),
+    LibreFmPassChanged(String),
+    LibreFmConnect,
+    LibreFmConnectResult(Result<Value, String>),
+    LibreFmLogout,
     CheckUpdates,
     UpdatesChecked(Result<Value, String>),
     OpenUrl(String),
@@ -870,6 +875,7 @@ struct App {
     store: Option<Arc<Store>>,
     discord_state: Arc<discord::DiscordState>,
     listenbrainz_state: Arc<listenbrainz::ListenBrainzState>,
+    librefm_state: Arc<librefm::LibreFmState>,
 
     page: Page,
     show_now_playing: bool,
@@ -950,6 +956,11 @@ struct App {
     listenbrainz_username: String,
     listenbrainz_input_token: String,
     listenbrainz_busy: bool,
+    librefm_connected: bool,
+    librefm_username: String,
+    librefm_input_user: String,
+    librefm_input_pass: String,
+    librefm_busy: bool,
     checking_updates: bool,
     update_status: Option<String>,
     update_notice: Option<UpdateNotice>,
@@ -982,6 +993,7 @@ impl App {
             store: None,
             discord_state,
             listenbrainz_state: Arc::new(listenbrainz::ListenBrainzState::new(None)),
+            librefm_state: Arc::new(librefm::LibreFmState::new(None)),
 
             page: Page::Home,
             show_now_playing: false,
@@ -1053,6 +1065,11 @@ impl App {
             listenbrainz_username: String::new(),
             listenbrainz_input_token: String::new(),
             listenbrainz_busy: false,
+            librefm_connected: false,
+            librefm_username: String::new(),
+            librefm_input_user: String::new(),
+            librefm_input_pass: String::new(),
+            librefm_busy: false,
             checking_updates: false,
             update_status: None,
             update_notice: None,
@@ -1072,6 +1089,16 @@ impl App {
                             status["username"].as_str().unwrap_or_default().to_string();
                     }
                     app.listenbrainz_state = lb_state;
+                }
+                if let Ok(session) = store.get_librefm_session() {
+                    let lfm_state = Arc::new(librefm::LibreFmState::new(session));
+                    if let Ok(status) = lfm_state.status() {
+                        app.librefm_connected =
+                            status["connected"].as_bool().unwrap_or(false);
+                        app.librefm_username =
+                            status["username"].as_str().unwrap_or_default().to_string();
+                    }
+                    app.librefm_state = lfm_state;
                 }
                 if let Ok(sp) = store.get_spotify_session() {
                     app.spotify_connected = sp["refreshToken"].is_string()
@@ -1229,7 +1256,7 @@ impl App {
     }
 
     fn scrobble_current_track(&mut self) -> Task<Message> {
-        if self.current_scrobbled || !self.listenbrainz_connected {
+        if self.current_scrobbled || (!self.listenbrainz_connected && !self.librefm_connected) {
             return Task::none();
         }
         let Some(track) = self.current_track.clone() else {
@@ -1241,19 +1268,33 @@ impl App {
             return Task::none();
         }
         self.current_scrobbled = true;
-        let state = Arc::clone(&self.listenbrainz_state);
         let payload = json!({
             "artist": track.artist,
             "track": track.title,
             "album": track.album,
             "duration": duration,
         });
-        Task::perform(
-            async move {
-                let _ = listenbrainz::scrobble(&state, &payload).await;
-            },
-            |_| Message::ClearToast,
-        )
+        let mut tasks = Vec::new();
+        if self.listenbrainz_connected {
+            let state = Arc::clone(&self.listenbrainz_state);
+            let payload = payload.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let _ = listenbrainz::scrobble(&state, &payload).await;
+                },
+                |_| Message::ClearToast,
+            ));
+        }
+        if self.librefm_connected {
+            let state = Arc::clone(&self.librefm_state);
+            tasks.push(Task::perform(
+                async move {
+                    let _ = librefm::scrobble(&state, &payload).await;
+                },
+                |_| Message::ClearToast,
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn start_track(&mut self, track: Track) -> Task<Message> {
@@ -1326,20 +1367,32 @@ impl App {
                     ));
                 }
 
-                if self.listenbrainz_connected {
-                    let lb = Arc::clone(&self.listenbrainz_state);
+                if self.listenbrainz_connected || self.librefm_connected {
                     let np_payload = json!({
                         "artist": track.artist,
                         "track": track.title,
                         "album": album,
                         "duration": duration,
                     });
-                    tasks.push(Task::perform(
-                        async move {
-                            let _ = listenbrainz::update_now_playing(&lb, &np_payload).await;
-                        },
-                        |_| Message::ClearToast,
-                    ));
+                    if self.listenbrainz_connected {
+                        let lb = Arc::clone(&self.listenbrainz_state);
+                        let payload = np_payload.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let _ = listenbrainz::update_now_playing(&lb, &payload).await;
+                            },
+                            |_| Message::ClearToast,
+                        ));
+                    }
+                    if self.librefm_connected {
+                        let lfm = Arc::clone(&self.librefm_state);
+                        tasks.push(Task::perform(
+                            async move {
+                                let _ = librefm::update_now_playing(&lfm, &np_payload).await;
+                            },
+                            |_| Message::ClearToast,
+                        ));
+                    }
                 }
 
                 Task::batch(tasks)
@@ -1963,6 +2016,55 @@ impl App {
                         self.listenbrainz_connected = false;
                         self.listenbrainz_username.clear();
                         self.set_toast("Disconnected from ListenBrainz.", false);
+                    }
+                }
+            }
+            Message::LibreFmUserChanged(user) => self.librefm_input_user = user,
+            Message::LibreFmPassChanged(pass) => self.librefm_input_pass = pass,
+            Message::LibreFmConnect => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let lfm = Arc::clone(&self.librefm_state);
+                let user = self.librefm_input_user.trim().to_string();
+                let pass = self.librefm_input_pass.clone();
+                if user.is_empty() || pass.is_empty() {
+                    self.set_toast("Enter your Libre.fm username and password.", true);
+                    return Task::none();
+                }
+                self.librefm_busy = true;
+                return Task::perform(
+                    async move {
+                        librefm::connect(&lfm, &store, &Value::String(user), &Value::String(pass))
+                            .await
+                    },
+                    Message::LibreFmConnectResult,
+                );
+            }
+            Message::LibreFmConnectResult(res) => {
+                self.librefm_busy = false;
+                match res {
+                    Ok(payload) => {
+                        self.librefm_connected = payload["connected"].as_bool().unwrap_or(false);
+                        self.librefm_username =
+                            payload["username"].as_str().unwrap_or_default().to_string();
+                        self.librefm_input_pass.clear();
+                        self.set_toast(
+                            format!("Connected to Libre.fm as {}.", self.librefm_username),
+                            false,
+                        );
+                    }
+                    Err(err) => self.set_toast(err, true),
+                }
+            }
+            Message::LibreFmLogout => {
+                if let Some(store) = &self.store {
+                    if let Err(err) = librefm::logout(&self.librefm_state, store) {
+                        self.set_toast(err, true);
+                    } else {
+                        self.librefm_connected = false;
+                        self.librefm_username.clear();
+                        self.set_toast("Disconnected from Libre.fm.", false);
                     }
                 }
             }
@@ -3469,7 +3571,61 @@ impl App {
                 .padding(18)
                 .style(move |_| card_style(p, 14.0));
 
-                column![discord_card, listenbrainz_card].spacing(14).into()
+                let librefm_body: Element<'_, Message> = if self.librefm_connected {
+                    row![
+                        text(format!("Connected as {}", self.librefm_username))
+                            .size(13)
+                            .color(p.primary)
+                            .width(Length::Fill),
+                        button(text("Sign out").size(12))
+                            .padding([7, 14])
+                            .style(danger_button_style(p))
+                            .on_press(Message::LibreFmLogout),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    column![
+                        text_input("Libre.fm username", &self.librefm_input_user)
+                            .padding([9, 12])
+                            .style(input_style(p))
+                            .on_input(Message::LibreFmUserChanged),
+                        text_input("Libre.fm password", &self.librefm_input_pass)
+                            .secure(true)
+                            .padding([9, 12])
+                            .style(input_style(p))
+                            .on_input(Message::LibreFmPassChanged)
+                            .on_submit(Message::LibreFmConnect),
+                        button(text(if self.librefm_busy { "Connecting..." } else { "Connect to Libre.fm" }).size(12))
+                            .padding([8, 16])
+                            .style(primary_button_style(p, 10.0))
+                            .on_press_maybe(if !self.librefm_busy {
+                                Some(Message::LibreFmConnect)
+                            } else {
+                                None
+                            }),
+                    ]
+                    .spacing(10)
+                    .into()
+                };
+
+                let librefm_card = container(
+                    column![
+                        text("Libre.fm Scrobbling").size(15).color(p.on_surface),
+                        text("Free and open-source GNU FM scrobbling. Sign in with your Libre.fm account to send Now Playing updates and scrobbles.")
+                            .size(12)
+                            .color(p.on_surface_variant),
+                        librefm_body,
+                    ]
+                    .spacing(12),
+                )
+                .width(Length::Fill)
+                .padding(18)
+                .style(move |_| card_style(p, 14.0));
+
+                column![discord_card, listenbrainz_card, librefm_card]
+                    .spacing(14)
+                    .into()
             }
             SettingsTab::About => container(
                 column![

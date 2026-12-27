@@ -37,8 +37,6 @@ jobs:
 
       - name: Build Application
         env:
-          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
-          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
           SPOTIFY_CLIENT_ID: ${{ vars.SPOTIFY_CLIENT_ID }}
           DISCORD_CLIENT_ID: ${{ vars.DISCORD_CLIENT_ID }}
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
@@ -94,8 +92,6 @@ jobs:
 
       - name: Build Application
         env:
-          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
-          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
           SPOTIFY_CLIENT_ID: ${{ vars.SPOTIFY_CLIENT_ID }}
           DISCORD_CLIENT_ID: ${{ vars.DISCORD_CLIENT_ID }}
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml

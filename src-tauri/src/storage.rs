@@ -37,7 +37,7 @@ impl Store {
                 if let Some(preferences) =
                     state.get_mut("preferences").and_then(Value::as_object_mut)
                 {
-                    preferences.remove("lastfmSessionKey");
+                    preferences.remove("listenbrainzToken");
                     preferences.remove("spotifyAccessToken");
                     preferences.remove("spotifyRefreshToken");
                     preferences.remove("spotifySpDc");
@@ -62,26 +62,26 @@ impl Store {
         }))
     }
 
-    pub fn get_lastfm_session(&self) -> Result<Option<(String, String)>, String> {
+    pub fn get_listenbrainz_session(&self) -> Result<Option<(String, String)>, String> {
         let data = self
             .data
             .lock()
             .map_err(|_| "Library data lock was poisoned".to_string())?;
         let preferences = data.get("preferences").and_then(Value::as_object);
         let username = preferences
-            .and_then(|preferences| preferences.get("lastfmUsername"))
+            .and_then(|preferences| preferences.get("listenbrainzUsername"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
-        let session_key = preferences
-            .and_then(|preferences| preferences.get("lastfmSessionKey"))
+        let token = preferences
+            .and_then(|preferences| preferences.get("listenbrainzToken"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
-        if username.is_empty() || session_key.is_empty() {
+        if username.is_empty() || token.is_empty() {
             Ok(None)
         } else {
-            Ok(Some((username.to_string(), session_key.to_string())))
+            Ok(Some((username.to_string(), token.to_string())))
         }
     }
 
@@ -605,24 +605,24 @@ mod tests {
     }
 
     #[test]
-    fn lastfm_session_survives_reopening_without_exposing_its_key_to_the_renderer() {
+    fn listenbrainz_session_survives_reopening_without_exposing_its_token_to_the_renderer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("library-data.json");
         let store = Store::open(path.clone()).unwrap();
         store
             .save_preferences(&json!({
-                "lastfmUsername": "alice",
-                "lastfmSessionKey": "private-session-key"
+                "listenbrainzUsername": "alice",
+                "listenbrainzToken": "private-user-token"
             }))
             .unwrap();
 
         let reopened = Store::open(path).unwrap();
         assert_eq!(
-            reopened.get_lastfm_session().unwrap(),
-            Some(("alice".to_string(), "private-session-key".to_string()))
+            reopened.get_listenbrainz_session().unwrap(),
+            Some(("alice".to_string(), "private-user-token".to_string()))
         );
         assert!(reopened.get_state().unwrap()["preferences"]
-            .get("lastfmSessionKey")
+            .get("listenbrainzToken")
             .is_none());
     }
 

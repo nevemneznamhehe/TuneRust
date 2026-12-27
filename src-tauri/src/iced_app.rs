@@ -1,6 +1,6 @@
 use crate::{
-    discord, lastfm, library, lyrics, marketplace, podcasts, sponsorblock, storage::Store, updates,
-    ytmusic,
+    discord, library, listenbrainz, lyrics, marketplace, podcasts, sponsorblock, storage::Store,
+    updates, ytmusic,
 };
 use iced::{
     application, border, theme,
@@ -540,7 +540,7 @@ impl Page {
             Self::Library => "Manage local music folders, favorites, and custom playlists.",
             Self::Podcasts => "Discover shows and inspect RSS episode feeds.",
             Self::Marketplace => "Native TuneRust themes and extensions.",
-            Self::Settings => "Theme palette, Discord Rich Presence, Last.fm, and updates.",
+            Self::Settings => "Theme palette, Discord Rich Presence, ListenBrainz, and updates.",
         }
     }
 }
@@ -761,11 +761,10 @@ enum Message {
     SettingsTabSelected(SettingsTab),
     ToggleDiscordRpc,
     DiscordResult(Result<Value, String>),
-    LastFmUserChanged(String),
-    LastFmPassChanged(String),
-    LastFmLogin,
-    LastFmLoginResult(Result<Value, String>),
-    LastFmLogout,
+    ListenBrainzTokenChanged(String),
+    ListenBrainzConnect,
+    ListenBrainzConnectResult(Result<Value, String>),
+    ListenBrainzLogout,
     CheckUpdates,
     UpdatesChecked(Result<Value, String>),
     OpenUrl(String),
@@ -870,7 +869,7 @@ impl AudioEngine {
 struct App {
     store: Option<Arc<Store>>,
     discord_state: Arc<discord::DiscordState>,
-    lastfm_state: Arc<lastfm::LastFmState>,
+    listenbrainz_state: Arc<listenbrainz::ListenBrainzState>,
 
     page: Page,
     show_now_playing: bool,
@@ -935,6 +934,7 @@ struct App {
     active_play_event_id: Option<String>,
     last_recorded_pos: f32,
     pending_listen_secs: f32,
+    current_scrobbled: bool,
     lyrics: Option<Value>,
     lyrics_loading: bool,
     sponsor_segments: Vec<(f64, f64, String)>,
@@ -946,12 +946,10 @@ struct App {
     discord_configured: bool,
     discord_rpc_enabled: bool,
     discord_presence_active: bool,
-    lastfm_configured: bool,
-    lastfm_connected: bool,
-    lastfm_username: String,
-    lastfm_input_user: String,
-    lastfm_input_pass: String,
-    lastfm_busy: bool,
+    listenbrainz_connected: bool,
+    listenbrainz_username: String,
+    listenbrainz_input_token: String,
+    listenbrainz_busy: bool,
     checking_updates: bool,
     update_status: Option<String>,
     update_notice: Option<UpdateNotice>,
@@ -983,7 +981,7 @@ impl App {
         let mut app = Self {
             store: None,
             discord_state,
-            lastfm_state: Arc::new(lastfm::LastFmState::new(None)),
+            listenbrainz_state: Arc::new(listenbrainz::ListenBrainzState::new(None)),
 
             page: Page::Home,
             show_now_playing: false,
@@ -1040,6 +1038,7 @@ impl App {
             active_play_event_id: None,
             last_recorded_pos: 0.0,
             pending_listen_secs: 0.0,
+            current_scrobbled: false,
             lyrics: None,
             lyrics_loading: false,
             sponsor_segments: Vec::new(),
@@ -1050,12 +1049,10 @@ impl App {
             discord_configured,
             discord_rpc_enabled: true,
             discord_presence_active: false,
-            lastfm_configured: false,
-            lastfm_connected: false,
-            lastfm_username: String::new(),
-            lastfm_input_user: String::new(),
-            lastfm_input_pass: String::new(),
-            lastfm_busy: false,
+            listenbrainz_connected: false,
+            listenbrainz_username: String::new(),
+            listenbrainz_input_token: String::new(),
+            listenbrainz_busy: false,
             checking_updates: false,
             update_status: None,
             update_notice: None,
@@ -1066,15 +1063,15 @@ impl App {
 
         match Store::open(data_file()) {
             Ok(store) => {
-                if let Ok(session) = store.get_lastfm_session() {
-                    let lfm_state = Arc::new(lastfm::LastFmState::new(session));
-                    if let Ok(status) = lfm_state.status() {
-                        app.lastfm_configured = status["configured"].as_bool().unwrap_or(false);
-                        app.lastfm_connected = status["connected"].as_bool().unwrap_or(false);
-                        app.lastfm_username =
+                if let Ok(session) = store.get_listenbrainz_session() {
+                    let lb_state = Arc::new(listenbrainz::ListenBrainzState::new(session));
+                    if let Ok(status) = lb_state.status() {
+                        app.listenbrainz_connected =
+                            status["connected"].as_bool().unwrap_or(false);
+                        app.listenbrainz_username =
                             status["username"].as_str().unwrap_or_default().to_string();
                     }
-                    app.lastfm_state = lfm_state;
+                    app.listenbrainz_state = lb_state;
                 }
                 if let Ok(sp) = store.get_spotify_session() {
                     app.spotify_connected = sp["refreshToken"].is_string()
@@ -1231,7 +1228,36 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn scrobble_current_track(&mut self) -> Task<Message> {
+        if self.current_scrobbled || !self.listenbrainz_connected {
+            return Task::none();
+        }
+        let Some(track) = self.current_track.clone() else {
+            return Task::none();
+        };
+        let duration = track.duration.max(0.0);
+        let threshold = (duration * 0.5).min(240.0);
+        if duration < 30.0 || f64::from(self.playback_position) < threshold {
+            return Task::none();
+        }
+        self.current_scrobbled = true;
+        let state = Arc::clone(&self.listenbrainz_state);
+        let payload = json!({
+            "artist": track.artist,
+            "track": track.title,
+            "album": track.album,
+            "duration": duration,
+        });
+        Task::perform(
+            async move {
+                let _ = listenbrainz::scrobble(&state, &payload).await;
+            },
+            |_| Message::ClearToast,
+        )
+    }
+
     fn start_track(&mut self, track: Track) -> Task<Message> {
+        let scrobble_task = self.scrobble_current_track();
         self.flush_listening_time();
         match self.audio.play(&track) {
             Ok(()) => {
@@ -1243,6 +1269,7 @@ impl App {
                 self.playback_position = 0.0;
                 self.last_recorded_pos = 0.0;
                 self.pending_listen_secs = 0.0;
+                self.current_scrobbled = false;
                 self.is_playing = true;
                 self.toast = None;
 
@@ -1271,6 +1298,7 @@ impl App {
                 let discord_task = self.discord_sync_task();
 
                 let mut tasks = vec![
+                    scrobble_task,
                     art_task,
                     discord_task,
                     Task::perform(
@@ -1298,17 +1326,17 @@ impl App {
                     ));
                 }
 
-                if self.lastfm_connected {
-                    let lfm = Arc::clone(&self.lastfm_state);
+                if self.listenbrainz_connected {
+                    let lb = Arc::clone(&self.listenbrainz_state);
                     let np_payload = json!({
                         "artist": track.artist,
                         "track": track.title,
                         "album": album,
-                        "duration": duration.round() as u64,
+                        "duration": duration,
                     });
                     tasks.push(Task::perform(
                         async move {
-                            let _ = lastfm::update_now_playing(&lfm, &np_payload).await;
+                            let _ = listenbrainz::update_now_playing(&lb, &np_payload).await;
                         },
                         |_| Message::ClearToast,
                     ));
@@ -1849,13 +1877,16 @@ impl App {
 
                 if self.audio.is_finished() {
                     self.flush_listening_time();
+                    let scrobble_task = self.scrobble_current_track();
                     if let Some(idx) = self.queue_index {
                         if idx + 1 < self.queue.len() {
                             let next = self.queue[idx + 1].clone();
                             self.queue_index = Some(idx + 1);
-                            return self.start_track(next);
+                            let next_task = self.start_track(next);
+                            return Task::batch(vec![scrobble_task, next_task]);
                         }
                     }
+                    return scrobble_task;
                 }
             }
 
@@ -1887,51 +1918,51 @@ impl App {
                     self.set_toast(format!("Discord RPC: {err}"), true);
                 }
             }
-            Message::LastFmUserChanged(u) => self.lastfm_input_user = u,
-            Message::LastFmPassChanged(p) => self.lastfm_input_pass = p,
-            Message::LastFmLogin => {
+            Message::ListenBrainzTokenChanged(token) => self.listenbrainz_input_token = token,
+            Message::ListenBrainzConnect => {
                 let Some(store) = self.store.clone() else {
                     return Task::none();
                 };
-                let lfm = Arc::clone(&self.lastfm_state);
-                let user = self.lastfm_input_user.trim().to_string();
-                let pass = self.lastfm_input_pass.clone();
-                if user.is_empty() || pass.is_empty() {
-                    self.set_toast("Enter your Last.fm username and password.", true);
+                let lb = Arc::clone(&self.listenbrainz_state);
+                let token = self.listenbrainz_input_token.trim().to_string();
+                if token.is_empty() {
+                    self.set_toast("Enter your ListenBrainz user token.", true);
                     return Task::none();
                 }
-                self.lastfm_busy = true;
+                self.listenbrainz_busy = true;
                 return Task::perform(
-                    async move {
-                        lastfm::login(&lfm, &store, &Value::String(user), &Value::String(pass)).await
-                    },
-                    Message::LastFmLoginResult,
+                    async move { listenbrainz::connect(&lb, &store, &Value::String(token)).await },
+                    Message::ListenBrainzConnectResult,
                 );
             }
-            Message::LastFmLoginResult(res) => {
-                self.lastfm_busy = false;
+            Message::ListenBrainzConnectResult(res) => {
+                self.listenbrainz_busy = false;
                 match res {
                     Ok(payload) => {
-                        self.lastfm_connected = payload["connected"].as_bool().unwrap_or(false);
-                        self.lastfm_username =
+                        self.listenbrainz_connected =
+                            payload["connected"].as_bool().unwrap_or(false);
+                        self.listenbrainz_username =
                             payload["username"].as_str().unwrap_or_default().to_string();
-                        self.lastfm_input_pass.clear();
+                        self.listenbrainz_input_token.clear();
                         self.set_toast(
-                            format!("Signed in to Last.fm as {}.", self.lastfm_username),
+                            format!(
+                                "Connected to ListenBrainz as {}.",
+                                self.listenbrainz_username
+                            ),
                             false,
                         );
                     }
                     Err(err) => self.set_toast(err, true),
                 }
             }
-            Message::LastFmLogout => {
+            Message::ListenBrainzLogout => {
                 if let Some(store) = &self.store {
-                    if let Err(err) = lastfm::logout(&self.lastfm_state, store) {
+                    if let Err(err) = listenbrainz::logout(&self.listenbrainz_state, store) {
                         self.set_toast(err, true);
                     } else {
-                        self.lastfm_connected = false;
-                        self.lastfm_username.clear();
-                        self.set_toast("Signed out of Last.fm.", false);
+                        self.listenbrainz_connected = false;
+                        self.listenbrainz_username.clear();
+                        self.set_toast("Disconnected from ListenBrainz.", false);
                     }
                 }
             }
@@ -3390,36 +3421,32 @@ impl App {
                 .padding(18)
                 .style(move |_| card_style(p, 14.0));
 
-                let lastfm_body: Element<'_, Message> = if self.lastfm_connected {
+                let listenbrainz_body: Element<'_, Message> = if self.listenbrainz_connected {
                     row![
-                        text(format!("Connected as {}", self.lastfm_username))
+                        text(format!("Connected as {}", self.listenbrainz_username))
                             .size(13)
                             .color(p.primary)
                             .width(Length::Fill),
                         button(text("Sign out").size(12))
                             .padding([7, 14])
                             .style(danger_button_style(p))
-                            .on_press(Message::LastFmLogout),
+                            .on_press(Message::ListenBrainzLogout),
                     ]
                     .align_y(Alignment::Center)
                     .into()
                 } else {
                     column![
-                        text_input("Last.fm username", &self.lastfm_input_user)
-                            .padding([9, 12])
-                            .style(input_style(p))
-                            .on_input(Message::LastFmUserChanged),
-                        text_input("Last.fm password", &self.lastfm_input_pass)
+                        text_input("ListenBrainz user token", &self.listenbrainz_input_token)
                             .secure(true)
                             .padding([9, 12])
                             .style(input_style(p))
-                            .on_input(Message::LastFmPassChanged)
-                            .on_submit(Message::LastFmLogin),
-                        button(text(if self.lastfm_busy { "Signing in…" } else { "Sign in to Last.fm" }).size(12))
+                            .on_input(Message::ListenBrainzTokenChanged)
+                            .on_submit(Message::ListenBrainzConnect),
+                        button(text(if self.listenbrainz_busy { "Connecting…" } else { "Connect to ListenBrainz" }).size(12))
                             .padding([8, 16])
                             .style(primary_button_style(p, 10.0))
-                            .on_press_maybe(if self.lastfm_configured && !self.lastfm_busy {
-                                Some(Message::LastFmLogin)
+                            .on_press_maybe(if !self.listenbrainz_busy {
+                                Some(Message::ListenBrainzConnect)
                             } else {
                                 None
                             }),
@@ -3428,17 +3455,13 @@ impl App {
                     .into()
                 };
 
-                let lastfm_card = container(
+                let listenbrainz_card = container(
                     column![
-                        text("Last.fm Scrobbling").size(15).color(p.on_surface),
-                        text(if self.lastfm_configured {
-                            "Automatically send Now Playing updates to Last.fm."
-                        } else {
-                            "LASTFM_API_KEY and LASTFM_SECRET are not configured in this build."
-                        })
-                        .size(12)
-                        .color(p.on_surface_variant),
-                        lastfm_body,
+                        text("ListenBrainz Scrobbling").size(15).color(p.on_surface),
+                        text("Free and open-source scrobbling. Paste your user token from listenbrainz.org/profile to send Now Playing updates and scrobbles.")
+                            .size(12)
+                            .color(p.on_surface_variant),
+                        listenbrainz_body,
                     ]
                     .spacing(12),
                 )
@@ -3446,7 +3469,7 @@ impl App {
                 .padding(18)
                 .style(move |_| card_style(p, 14.0));
 
-                column![discord_card, lastfm_card].spacing(14).into()
+                column![discord_card, listenbrainz_card].spacing(14).into()
             }
             SettingsTab::About => container(
                 column![

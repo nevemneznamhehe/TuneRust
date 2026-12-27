@@ -2,8 +2,8 @@
 
 mod discord;
 mod iced_app;
-mod lastfm;
 mod library;
+mod listenbrainz;
 mod lyrics;
 mod marketplace;
 mod podcasts;

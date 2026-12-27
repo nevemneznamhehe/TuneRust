@@ -23,7 +23,7 @@ The native desktop app provides:
 * Synced LRCLIB lyrics and SponsorBlock lookups
 * YouTube Music search, home/category feeds, collection drill-down, and stream resolution helpers
 * Podcast search/RSS feeds, Marketplace catalog, and local monthly/yearly listening recaps
-* Last.fm login/logout and Now Playing updates (build-time `LASTFM_API_KEY` and `LASTFM_SECRET`)
+* ListenBrainz user-token connection, Now Playing updates, and scrobbling (free API, no API key or secret required)
 * Discord Rich Presence with a persistent IPC connection (build/runtime `DISCORD_CLIENT_ID`)
 * GitHub release update checks
 
@@ -31,7 +31,6 @@ Still in progress for the native app:
 
 * HTTP audio streaming into `rodio` for YouTube Music and podcasts
 * Native Spotify OAuth/Web Player sign-in in the Iced UI
-* Last.fm scrobbling
 * YouTube Music account sign-in
 * AI translation, Together Mode, backups, and M3U import/export
 
@@ -96,7 +95,7 @@ TunerRust/
 │   │   ├── iced_app.rs        # Native Rust + Iced 0.13 UI (Signal Dark/AMOLED/Light)
 │   │   ├── lib.rs             # Module wiring, app entrypoint, and URL opener
 │   │   ├── discord.rs         # Persistent Discord Rich Presence IPC client
-│   │   ├── lastfm.rs          # Last.fm mobile-session auth & scrobbling helpers
+│   │   ├── listenbrainz.rs    # ListenBrainz token auth, Now Playing & scrobbling helpers
 │   │   ├── spotify.rs         # Saved Spotify session, OAuth & GraphQL helpers
 │   │   ├── ytmusic.rs         # YouTube Music InnerTube & yt-dlp resolver
 │   │   ├── library.rs         # Local audio scanner & metadata (lofty)

@@ -15,7 +15,6 @@ serde_json = "1"
 sha2 = "0.10"
 quick-xml = "0.42"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-md5 = "0.7"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 discord-rich-presence = "1.2.0"

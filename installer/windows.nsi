@@ -1,7 +1,7 @@
 Unicode True
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.3.0"
+  !define APP_VERSION "1.3.1"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "dist\windows"

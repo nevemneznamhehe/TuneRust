@@ -1,5 +1,5 @@
 use crate::{
-    discord, librefm, library, listenbrainz, lyrics, marketplace, podcasts, sponsorblock,
+    discord, librefm, library, listenbrainz, lyrics, marketplace, podcasts, spotify, sponsorblock,
     storage::Store, updates, ytmusic,
 };
 use iced::{
@@ -535,7 +535,7 @@ impl Page {
         match self {
             Self::Home => "Curated feeds, live categories, and your local library.",
             Self::Search => "Search tracks, albums, artists, playlists, or local files.",
-            Self::Spotify => "Inspect your saved Spotify bridge connection status.",
+            Self::Spotify => "Connect Spotify and manage your Spotify bridge session.",
             Self::Recap => "A private look at what you have been listening to.",
             Self::Library => "Manage local music folders, favorites, and custom playlists.",
             Self::Podcasts => "Discover shows and inspect RSS episode feeds.",
@@ -753,6 +753,13 @@ enum Message {
     SponsorBlockLoaded(String, Result<Value, String>),
     PlaybackTick,
 
+    // Spotify
+    SpotifyOAuthLogin,
+    SpotifyAuthResult(Result<Value, String>),
+    SpotifyManualChanged(String),
+    SpotifyManualConnect,
+    SpotifyDisconnect,
+
     // Recap
     RecapPeriodChanged(RecapPeriod),
     RecapShift(i32),
@@ -876,6 +883,7 @@ struct App {
     discord_state: Arc<discord::DiscordState>,
     listenbrainz_state: Arc<listenbrainz::ListenBrainzState>,
     librefm_state: Arc<librefm::LibreFmState>,
+    spotify_state: Arc<spotify::SpotifyState>,
 
     page: Page,
     show_now_playing: bool,
@@ -913,9 +921,12 @@ struct App {
     collection_tracks: Vec<Track>,
     collection_loading: bool,
 
-    // Spotify status (read from saved session)
+    // Spotify
+    spotify_configured: bool,
     spotify_connected: bool,
     spotify_user_label: Option<String>,
+    spotify_manual_input: String,
+    spotify_busy: bool,
 
     // Podcasts
     podcast_subscriptions: Vec<Value>,
@@ -994,6 +1005,9 @@ impl App {
             discord_state,
             listenbrainz_state: Arc::new(listenbrainz::ListenBrainzState::new(None)),
             librefm_state: Arc::new(librefm::LibreFmState::new(None)),
+            spotify_state: Arc::new(
+                spotify::SpotifyState::new(json!({})).expect("empty Spotify session is valid"),
+            ),
 
             page: Page::Home,
             show_now_playing: false,
@@ -1028,8 +1042,11 @@ impl App {
             collection_tracks: Vec::new(),
             collection_loading: false,
 
+            spotify_configured: false,
             spotify_connected: false,
             spotify_user_label: None,
+            spotify_manual_input: String::new(),
+            spotify_busy: false,
 
             podcast_subscriptions: Vec::new(),
             podcast_results: Vec::new(),
@@ -1100,14 +1117,25 @@ impl App {
                     }
                     app.librefm_state = lfm_state;
                 }
-                if let Ok(sp) = store.get_spotify_session() {
-                    app.spotify_connected = sp["refreshToken"].is_string()
-                        || sp["spDc"].is_string()
-                        || sp["accessToken"].is_string();
-                    app.spotify_user_label = sp
-                        .pointer("/user/displayName")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                let spotify_session = store
+                    .get_spotify_session()
+                    .unwrap_or_else(|_| json!({}));
+                match spotify::SpotifyState::new(spotify_session) {
+                    Ok(spotify_state) => {
+                        let spotify_state = Arc::new(spotify_state);
+                        if let Ok(status) = spotify_state.status() {
+                            app.spotify_configured =
+                                status["configured"].as_bool().unwrap_or(false);
+                            app.spotify_connected =
+                                status["connected"].as_bool().unwrap_or(false);
+                            app.spotify_user_label = status
+                                .pointer("/user/displayName")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                        }
+                        app.spotify_state = spotify_state;
+                    }
+                    Err(error) => app.toast = Some((error, true)),
                 }
                 match store.get_state() {
                     Ok(state) => {
@@ -2068,6 +2096,84 @@ impl App {
                     }
                 }
             }
+            Message::SpotifyOAuthLogin => {
+                if self.spotify_busy {
+                    return Task::none();
+                }
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let state = Arc::clone(&self.spotify_state);
+                self.spotify_busy = true;
+                return Task::perform(
+                    async move { spotify::login_oauth(&state, &store).await },
+                    Message::SpotifyAuthResult,
+                );
+            }
+            Message::SpotifyManualChanged(input) => self.spotify_manual_input = input,
+            Message::SpotifyManualConnect => {
+                if self.spotify_busy {
+                    return Task::none();
+                }
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let input = self.spotify_manual_input.trim().to_string();
+                if input.is_empty() {
+                    self.set_toast("Enter a Spotify sp_dc cookie or Bearer access token.", true);
+                    return Task::none();
+                }
+                let state = Arc::clone(&self.spotify_state);
+                self.spotify_busy = true;
+                return Task::perform(
+                    async move {
+                        spotify::connect_manual(&state, &store, &Value::String(input)).await
+                    },
+                    Message::SpotifyAuthResult,
+                );
+            }
+            Message::SpotifyAuthResult(result) => {
+                self.spotify_busy = false;
+                match result {
+                    Ok(payload) => {
+                        self.spotify_connected = true;
+                        if let Some(label) = payload
+                            .pointer("/user/displayName")
+                            .and_then(Value::as_str)
+                            .filter(|label| !label.is_empty())
+                        {
+                            self.spotify_user_label = Some(label.to_string());
+                        }
+                        self.spotify_manual_input.clear();
+                        let label = self
+                            .spotify_user_label
+                            .clone()
+                            .unwrap_or_else(|| "Spotify User".to_string());
+                        self.set_toast(format!("Connected to Spotify as {label}."), false);
+                    }
+                    Err(err) => {
+                        self.spotify_connected = self
+                            .spotify_state
+                            .status()
+                            .ok()
+                            .and_then(|status| status["connected"].as_bool())
+                            .unwrap_or(false);
+                        self.set_toast(err, true);
+                    }
+                }
+            }
+            Message::SpotifyDisconnect => {
+                if let Some(store) = &self.store {
+                    if let Err(err) = spotify::disconnect(&self.spotify_state, store) {
+                        self.set_toast(err, true);
+                    } else {
+                        self.spotify_connected = false;
+                        self.spotify_user_label = None;
+                        self.spotify_manual_input.clear();
+                        self.set_toast("Disconnected from Spotify.", false);
+                    }
+                }
+            }
             Message::CheckUpdates => {
                 self.checking_updates = true;
                 self.update_status = None;
@@ -2863,21 +2969,21 @@ impl App {
     fn spotify_view(&self, p: SignalPalette) -> Element<'_, Message> {
         let status_label = if self.spotify_connected {
             format!(
-                "Saved session detected{}",
+                "Connected{}",
                 self.spotify_user_label
                     .as_deref()
-                    .map(|u| format!(" ({u})"))
+                    .map(|u| format!(" as {u}"))
                     .unwrap_or_default()
             )
         } else {
             "Not connected".to_string()
         };
 
-        container(
+        let header = container(
             column![
-                text("SPOTIFY BRIDGE STATUS").size(10).color(p.primary),
+                text("SPOTIFY BRIDGE").size(10).color(p.primary),
                 text(status_label).size(18).color(p.on_surface),
-                text("Native OAuth / Web Player sign-in for the standalone Iced 1.3 build is next on the roadmap. Existing saved credentials remain safely stored in library-data.json.")
+                text("Connect with Spotify OAuth or a Web Player session. TuneRust resolves selected Spotify tracks through YouTube Music and does not stream audio from Spotify.")
                     .size(13)
                     .color(p.on_surface_variant),
             ]
@@ -2885,8 +2991,118 @@ impl App {
         )
         .width(Length::Fill)
         .padding(22)
-        .style(move |_| card_style(p, 16.0))
-        .into()
+        .style(move |_| card_style(p, 16.0));
+
+        let mut content = column![header].spacing(16);
+
+        if self.spotify_connected {
+            let account_card = container(
+                column![
+                    text("Spotify Account").size(15).color(p.on_surface),
+                    text(format!(
+                        "Signed in as {}.",
+                        self.spotify_user_label
+                            .as_deref()
+                            .unwrap_or("Spotify User")
+                    ))
+                    .size(12)
+                    .color(p.on_surface_variant),
+                    button(text("Disconnect").size(12))
+                        .padding([8, 16])
+                        .style(danger_button_style(p))
+                        .on_press(Message::SpotifyDisconnect),
+                ]
+                .spacing(12),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 14.0));
+            content = content.push(account_card);
+        } else {
+            let oauth_card = container(
+                column![
+                    text("Connect with Spotify OAuth").size(15).color(p.on_surface),
+                    text(if self.spotify_configured {
+                        "Opens Spotify in your browser using secure OAuth PKCE sign-in and returns automatically."
+                    } else {
+                        "Set SPOTIFY_CLIENT_ID at build or runtime time to enable browser OAuth sign-in."
+                    })
+                    .size(12)
+                    .color(p.on_surface_variant),
+                    button(
+                        text(if self.spotify_busy {
+                            "Waiting for Spotify sign-in..."
+                        } else {
+                            "Connect with Spotify"
+                        })
+                        .size(13),
+                    )
+                    .padding([10, 18])
+                    .style(primary_button_style(p, 10.0))
+                    .on_press_maybe(if !self.spotify_busy {
+                        Some(Message::SpotifyOAuthLogin)
+                    } else {
+                        None
+                    }),
+                ]
+                .spacing(12),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 14.0));
+
+            let manual_card = container(
+                column![
+                    text("Connect with Spotify Web Player").size(15).color(p.on_surface),
+                    text("Open Spotify Web Player and sign in, then paste your sp_dc cookie from browser Developer Tools (Application -> Cookies -> open.spotify.com) or a Bearer access token.")
+                        .size(12)
+                        .color(p.on_surface_variant),
+                    text_input(
+                        "sp_dc cookie or Bearer access token",
+                        &self.spotify_manual_input,
+                    )
+                    .secure(true)
+                    .padding([9, 12])
+                    .style(input_style(p))
+                    .on_input(Message::SpotifyManualChanged)
+                    .on_submit(Message::SpotifyManualConnect),
+                    row![
+                        button(
+                            text(if self.spotify_busy {
+                                "Connecting..."
+                            } else {
+                                "Connect Web Player"
+                            })
+                            .size(12),
+                        )
+                        .padding([8, 16])
+                        .style(primary_button_style(p, 10.0))
+                        .on_press_maybe(if !self.spotify_busy
+                            && !self.spotify_manual_input.trim().is_empty()
+                        {
+                            Some(Message::SpotifyManualConnect)
+                        } else {
+                            None
+                        }),
+                        button(text("Open Spotify Web Player").size(12))
+                            .padding([8, 16])
+                            .style(secondary_button_style(p, true))
+                            .on_press(Message::OpenUrl(
+                                "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F".to_string(),
+                            )),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(12),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 14.0));
+
+            content = content.push(oauth_card).push(manual_card);
+        }
+
+        content.into()
     }
 
     fn recap_view(&self, p: SignalPalette) -> Element<'_, Message> {

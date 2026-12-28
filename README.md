@@ -24,13 +24,13 @@ The native desktop app provides:
 * YouTube Music search, home/category feeds, collection drill-down, and stream resolution helpers
 * Podcast search/RSS feeds, Marketplace catalog, and local monthly/yearly listening recaps
 * ListenBrainz user-token connection and Libre.fm account connection, both with Now Playing updates and scrobbling (free services, no API key or secret required)
+* Spotify connection with native browser OAuth (PKCE) or Spotify Web Player `sp_dc` cookie / Bearer token sign-in, with credentials stored in `library-data.json`
 * Discord Rich Presence with a persistent IPC connection (build/runtime `DISCORD_CLIENT_ID`)
 * GitHub release update checks
 
 Still in progress for the native app:
 
 * HTTP audio streaming into `rodio` for YouTube Music and podcasts
-* Native Spotify OAuth/Web Player sign-in in the Iced UI
 * YouTube Music account sign-in
 * AI translation, Together Mode, backups, and M3U import/export
 
@@ -44,7 +44,12 @@ Releases provide a native Windows installer (`.exe`) and a Linux AppImage (`.App
 
 ### Spotify connection
 
-Saved Spotify sessions from earlier builds remain in `library-data.json` and are read by the native app. Native Spotify OAuth / Web Player sign-in inside the Iced interface is still pending. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
+Open **Spotify** in the sidebar to connect your account either way:
+
+* **Connect with Spotify** — browser OAuth with PKCE. TuneRust opens Spotify's sign-in page and receives the callback locally at `http://127.0.0.1:43857/callback`. Set a public `SPOTIFY_CLIENT_ID` (GitHub Actions repository variable or runtime environment variable) whose Spotify app allows that redirect URI.
+* **Connect Web Player** — paste an `sp_dc` cookie from `open.spotify.com` (browser Developer Tools → Application → Cookies) or a Bearer access token.
+
+The resulting session is saved in `library-data.json` and can be cleared at any time with **Disconnect**. Existing sessions from earlier builds are picked up automatically. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
 
 ### Scrobbling
 

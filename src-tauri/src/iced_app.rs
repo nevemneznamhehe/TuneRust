@@ -1,6 +1,6 @@
 use crate::{
-    discord, librefm, library, listenbrainz, lyrics, marketplace, podcasts, spotify, sponsorblock,
-    storage::Store, updates, ytmusic,
+    ai, discord, librefm, library, listenbrainz, lyrics, marketplace, podcasts, spotify,
+    sponsorblock, storage::Store, together, updates, ytmusic,
 };
 use iced::{
     application, border, theme,
@@ -612,16 +612,23 @@ enum RecapPeriod {
 enum SettingsTab {
     Appearance,
     Integrations,
+    Data,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 3] = [Self::Appearance, Self::Integrations, Self::About];
+    const ALL: [Self; 4] = [
+        Self::Appearance,
+        Self::Integrations,
+        Self::Data,
+        Self::About,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Integrations => "Integrations",
+            Self::Data => "Data & Sync",
             Self::About => "About",
         }
     }
@@ -643,6 +650,8 @@ struct Track {
     source: String,
     #[serde(default)]
     path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_url: Option<String>,
 }
 
 fn local_source() -> String {
@@ -751,6 +760,7 @@ enum Message {
     VolumeChanged(f32),
     LyricsLoaded(String, Result<Value, String>),
     SponsorBlockLoaded(String, Result<Value, String>),
+    StreamReady(Track, Result<Vec<u8>, String>),
     PlaybackTick,
 
     // Spotify
@@ -759,6 +769,35 @@ enum Message {
     SpotifyManualChanged(String),
     SpotifyManualConnect,
     SpotifyDisconnect,
+
+    // YouTube Music account
+    YouTubeCookieChanged(String),
+    YouTubeConnect,
+    YouTubeDisconnect,
+
+    // AI lyrics translation
+    AiProviderSelected(String),
+    AiModelChanged(String),
+    AiLanguageChanged(String),
+    AiApiKeyChanged(String),
+    AiSaveConfig,
+    TranslateLyrics,
+    LyricsTranslated(Result<Value, String>),
+    ToggleTranslatedLyrics,
+
+    // Together Mode
+    TogetherJoinChanged(String),
+    TogetherHost,
+    TogetherStopHost,
+    TogetherJoin,
+    TogetherLeave,
+    TogetherTick,
+
+    // Backups & M3U
+    ExportBackup,
+    ImportBackup,
+    ImportM3u,
+    ExportM3u(String),
 
     // Recap
     RecapPeriodChanged(RecapPeriod),
@@ -798,12 +837,28 @@ struct AudioEngine {
 impl AudioEngine {
     fn play(&mut self, track: &Track) -> Result<(), String> {
         let path = track.path.as_deref().ok_or_else(|| {
-            "Online streaming playback is not wired to rodio yet — choose a local track to play audio.".to_string()
+            "This track has no local audio file; resolve it as a stream first.".to_string()
         })?;
         let file = File::open(path)
             .map_err(|error| format!("Could not open audio file {path}: {error}"))?;
         let decoder = rodio::Decoder::try_from(file)
             .map_err(|error| format!("Could not decode audio file {path}: {error}"))?;
+        self.start_decoder(decoder)
+    }
+
+    fn play_bytes(&mut self, bytes: Vec<u8>, label: &str) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Err(format!("The audio stream for {label} was empty."));
+        }
+        let decoder = rodio::Decoder::try_from(std::io::Cursor::new(bytes))
+            .map_err(|error| format!("Could not decode the audio stream for {label}: {error}"))?;
+        self.start_decoder(decoder)
+    }
+
+    fn start_decoder<R>(&mut self, decoder: rodio::Decoder<R>) -> Result<(), String>
+    where
+        R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    {
         if self.output.is_none() {
             let mut output = rodio::DeviceSinkBuilder::open_default_sink()
                 .map_err(|error| format!("Could not open an audio output device: {error}"))?;
@@ -928,6 +983,34 @@ struct App {
     spotify_manual_input: String,
     spotify_busy: bool,
 
+    // YouTube Music account
+    youtube_connected: bool,
+    youtube_cookie_input: String,
+
+    // AI lyrics translation
+    ai_provider: String,
+    ai_model: String,
+    ai_language: String,
+    ai_api_key_input: String,
+    ai_configured: bool,
+    lyrics_translating: bool,
+    translated_lines: Vec<String>,
+    show_translated_lyrics: bool,
+    translated_language: Option<String>,
+
+    // Together Mode
+    together_state: Arc<together::TogetherState>,
+    together_join_input: String,
+    together_hosting: bool,
+    together_host_url: Option<String>,
+    together_clients: usize,
+    together_connected_url: Option<String>,
+    together_remote_state: Option<Value>,
+    together_status: Option<String>,
+
+    // Backups & M3U
+    backup_status: Option<String>,
+
     // Podcasts
     podcast_subscriptions: Vec<Value>,
     podcast_results: Vec<Value>,
@@ -958,6 +1041,8 @@ struct App {
     playback_position: f32,
     volume: f32,
     is_playing: bool,
+    pending_stream_id: Option<String>,
+    stream_loading: bool,
 
     // Integrations & Updates
     discord_configured: bool,
@@ -989,11 +1074,123 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.current_track.is_some() {
+        let playback = if self.current_track.is_some() {
             iced::time::every(Duration::from_millis(250)).map(|_| Message::PlaybackTick)
         } else {
             Subscription::none()
+        };
+        let together = if self.together_hosting || self.together_connected_url.is_some() {
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::TogetherTick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch(vec![playback, together])
+    }
+
+    fn apply_saved_state(&mut self, state: &Value) {
+        self.directories = string_array(&state["localDirectories"]);
+        self.favorites = decode_array(state["favorites"].clone(), "favorites").unwrap_or_default();
+        self.playlists = decode_array(state["playlists"].clone(), "playlists").unwrap_or_default();
+        self.podcast_subscriptions = state["podcastSubscriptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        self.theme_mode =
+            ThemeMode::from_str(state["preferences"]["theme"].as_str().unwrap_or("dark"));
+        self.volume = state["preferences"]["volume"]
+            .as_f64()
+            .unwrap_or(0.8)
+            .clamp(0.0, 1.0) as f32;
+        self.discord_rpc_enabled = state["preferences"]["discordRpcEnabled"]
+            .as_bool()
+            .unwrap_or(true);
+        self.total_listening_seconds = state["totalListeningSeconds"]
+            .as_f64()
+            .unwrap_or(0.0);
+        self.installed_addons = json!({
+            "themes": state["installedThemes"].as_array().cloned().unwrap_or_default(),
+            "extensions": state["installedExtensions"].as_array().cloned().unwrap_or_default()
+        });
+    }
+
+    fn reload_store_state(&mut self) {
+        if let Some(store) = &self.store {
+            match store.get_state() {
+                Ok(state) => self.apply_saved_state(&state),
+                Err(error) => self.set_toast(error, true),
+            }
         }
+    }
+
+    fn together_playback_state(&self) -> Value {
+        let track = self
+            .current_track
+            .as_ref()
+            .and_then(|track| serde_json::to_value(track).ok())
+            .unwrap_or(Value::Null);
+        json!({
+            "track": track,
+            "isPlaying": self.is_playing,
+            "position": self.playback_position,
+            "updatedAt": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        })
+    }
+
+    fn broadcast_together_state(&mut self) {
+        if self.together_hosting {
+            let state = self.together_playback_state();
+            let result = self.together_state.broadcast(&state);
+            if let Some(clients) = result["clients"].as_u64() {
+                self.together_clients = clients as usize;
+            }
+        }
+    }
+
+    fn sync_together_status(&mut self) {
+        let status = self.together_state.status();
+        self.together_hosting = status["hosting"].as_bool().unwrap_or(false);
+        self.together_host_url = status["hostUrl"].as_str().map(str::to_string);
+        self.together_clients = status["clients"].as_u64().unwrap_or(0) as usize;
+        self.together_connected_url = status["connectedUrl"].as_str().map(str::to_string);
+        self.together_remote_state = status["remoteState"]
+            .as_object()
+            .map(|_| status["remoteState"].clone());
+        if let Some(error) = status["error"].as_str() {
+            self.together_status = Some(error.to_string());
+        }
+    }
+
+    fn reset_translation(&mut self) {
+        self.translated_lines.clear();
+        self.show_translated_lyrics = false;
+        self.translated_language = None;
+        self.lyrics_translating = false;
+    }
+
+    fn current_lyrics_lines(&self) -> Vec<String> {
+        let Some(lyrics) = &self.lyrics else {
+            return Vec::new();
+        };
+        let synced = lyrics["synced"].as_array().cloned().unwrap_or_default();
+        if !synced.is_empty() {
+            return synced
+                .iter()
+                .take(ai::MAX_TRANSLATION_LINES)
+                .map(|line| line["text"].as_str().unwrap_or_default().to_string())
+                .collect();
+        }
+        lyrics["plain"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(ai::MAX_TRANSLATION_LINES)
+            .map(str::to_string)
+            .collect()
     }
 
     fn new() -> (Self, Task<Message>) {
@@ -1008,6 +1205,7 @@ impl App {
             spotify_state: Arc::new(
                 spotify::SpotifyState::new(json!({})).expect("empty Spotify session is valid"),
             ),
+            together_state: Arc::new(together::TogetherState::new()),
 
             page: Page::Home,
             show_now_playing: false,
@@ -1048,6 +1246,29 @@ impl App {
             spotify_manual_input: String::new(),
             spotify_busy: false,
 
+            youtube_connected: false,
+            youtube_cookie_input: String::new(),
+
+            ai_provider: "openai".to_string(),
+            ai_model: ai::default_model("openai").to_string(),
+            ai_language: "English".to_string(),
+            ai_api_key_input: String::new(),
+            ai_configured: false,
+            lyrics_translating: false,
+            translated_lines: Vec::new(),
+            show_translated_lyrics: false,
+            translated_language: None,
+
+            together_join_input: String::new(),
+            together_hosting: false,
+            together_host_url: None,
+            together_clients: 0,
+            together_connected_url: None,
+            together_remote_state: None,
+            together_status: None,
+
+            backup_status: None,
+
             podcast_subscriptions: Vec::new(),
             podcast_results: Vec::new(),
             podcast_feed: None,
@@ -1074,6 +1295,8 @@ impl App {
             playback_position: 0.0,
             volume: 0.8,
             is_playing: false,
+            pending_stream_id: None,
+            stream_loading: false,
 
             discord_configured,
             discord_rpc_enabled: true,
@@ -1137,35 +1360,32 @@ impl App {
                     }
                     Err(error) => app.toast = Some((error, true)),
                 }
-                match store.get_state() {
-                    Ok(state) => {
-                        app.directories = string_array(&state["localDirectories"]);
-                        app.favorites = decode_array(state["favorites"].clone(), "favorites")
-                            .unwrap_or_default();
-                        app.playlists = decode_array(state["playlists"].clone(), "playlists")
-                            .unwrap_or_default();
-                        app.podcast_subscriptions = state["podcastSubscriptions"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        app.theme_mode = ThemeMode::from_str(
-                            state["preferences"]["theme"].as_str().unwrap_or("dark"),
-                        );
-                        app.volume = state["preferences"]["volume"]
-                            .as_f64()
-                            .unwrap_or(0.8)
-                            .clamp(0.0, 1.0) as f32;
-                        app.discord_rpc_enabled = state["preferences"]["discordRpcEnabled"]
-                            .as_bool()
-                            .unwrap_or(true);
-                        app.total_listening_seconds = state["totalListeningSeconds"]
-                            .as_f64()
-                            .unwrap_or(0.0);
-                        app.installed_addons = json!({
-                            "themes": state["installedThemes"].as_array().cloned().unwrap_or_default(),
-                            "extensions": state["installedExtensions"].as_array().cloned().unwrap_or_default()
-                        });
+                if let Ok(Some(cookie)) = store.get_youtube_cookie() {
+                    match ytmusic::configure_auth(Some(cookie)) {
+                        Ok(status) => {
+                            app.youtube_connected =
+                                status["connected"].as_bool().unwrap_or(false)
+                        }
+                        Err(error) => app.toast = Some((error, true)),
                     }
+                }
+                if let Ok(config) = store.get_ai_config() {
+                    app.ai_provider = config["provider"]
+                        .as_str()
+                        .unwrap_or("openai")
+                        .to_string();
+                    app.ai_model = config["model"]
+                        .as_str()
+                        .unwrap_or_else(|| ai::default_model(&app.ai_provider))
+                        .to_string();
+                    app.ai_language = config["targetLanguage"]
+                        .as_str()
+                        .unwrap_or("English")
+                        .to_string();
+                    app.ai_configured = config["configured"].as_bool().unwrap_or(false);
+                }
+                match store.get_state() {
+                    Ok(state) => app.apply_saved_state(&state),
                     Err(error) => app.toast = Some((error, true)),
                 }
                 app.store = Some(Arc::new(store));
@@ -1326,14 +1546,63 @@ impl App {
     }
 
     fn start_track(&mut self, track: Track) -> Task<Message> {
+        self.pending_stream_id = None;
+        self.stream_loading = false;
+        if track.path.is_some() && track.source != "podcast" && track.source != "youtube" {
+            return self.start_resolved_track(track, None);
+        }
+        let stream_url = track
+            .stream_url
+            .clone()
+            .or_else(|| track.path.clone().filter(|path| path.starts_with("http")));
+        if track.source == "youtube" {
+            self.pending_stream_id = Some(track.id.clone());
+            self.stream_loading = true;
+            self.set_toast(format!("Resolving stream for {}...", track.title), false);
+            let resource_dir = resource_dir();
+            return Task::perform(
+                async move {
+                    let result = resolve_youtube_audio(&track.id, &resource_dir).await;
+                    (track, result)
+                },
+                |(track, result)| Message::StreamReady(track, result),
+            );
+        }
+        if let Some(url) = stream_url {
+            self.pending_stream_id = Some(track.id.clone());
+            self.stream_loading = true;
+            self.set_toast(format!("Loading stream for {}...", track.title), false);
+            return Task::perform(
+                async move {
+                    let result = fetch_audio_bytes(&url).await;
+                    (track, result)
+                },
+                |(track, result)| Message::StreamReady(track, result),
+            );
+        }
+        self.start_resolved_track(track, None)
+    }
+
+    fn start_resolved_track(
+        &mut self,
+        track: Track,
+        audio_bytes: Option<Vec<u8>>,
+    ) -> Task<Message> {
         let scrobble_task = self.scrobble_current_track();
         self.flush_listening_time();
-        match self.audio.play(&track) {
+        let play_result = match audio_bytes {
+            Some(bytes) => self.audio.play_bytes(bytes, &track.title),
+            None => self.audio.play(&track),
+        };
+        self.pending_stream_id = None;
+        self.stream_loading = false;
+        match play_result {
             Ok(()) => {
                 self.audio.set_volume(self.volume);
                 self.current_track = Some(track.clone());
                 self.lyrics = None;
                 self.lyrics_loading = true;
+                self.reset_translation();
                 self.sponsor_segments.clear();
                 self.playback_position = 0.0;
                 self.last_recorded_pos = 0.0;
@@ -1341,6 +1610,7 @@ impl App {
                 self.current_scrobbled = false;
                 self.is_playing = true;
                 self.toast = None;
+                self.broadcast_together_state();
 
                 if let Some(store) = &self.store {
                     if let Ok(value) = serde_json::to_value(&track) {
@@ -1749,6 +2019,77 @@ impl App {
                     }
                 }
             }
+            Message::ImportM3u => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import M3U playlist")
+                    .add_filter("M3U Playlist", &["m3u8", "m3u"])
+                    .pick_file()
+                else {
+                    return Task::none();
+                };
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                match store.import_m3u(&path).and_then(|payload| {
+                    decode_array(payload["playlists"].clone(), "playlists")
+                        .map(|playlists| (payload, playlists))
+                }) {
+                    Ok((payload, playlists)) => {
+                        self.playlists = playlists;
+                        self.library_tab = LibraryTab::Playlists;
+                        self.selected_playlist_id = None;
+                        let count = payload["importedCount"].as_u64().unwrap_or(0);
+                        let name = payload["name"].as_str().unwrap_or("playlist");
+                        self.set_toast(
+                            format!("Imported {count} tracks into \"{name}\"."),
+                            false,
+                        );
+                    }
+                    Err(error) => self.set_toast(error, true),
+                }
+            }
+            Message::ExportM3u(playlist_id) => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let name = self
+                    .playlists
+                    .iter()
+                    .find(|playlist| playlist.id == playlist_id)
+                    .map(|playlist| playlist.name.clone())
+                    .unwrap_or_else(|| "playlist".to_string());
+                let safe_name: String = name
+                    .chars()
+                    .map(|character| {
+                        if matches!(character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                        {
+                            '_'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect();
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export M3U playlist")
+                    .set_file_name(format!("{safe_name}.m3u8"))
+                    .add_filter("M3U Playlist", &["m3u8", "m3u"])
+                    .save_file()
+                else {
+                    return Task::none();
+                };
+                match store
+                    .export_m3u(&json!(playlist_id))
+                    .and_then(|contents| {
+                        std::fs::write(&path, contents)
+                            .map_err(|error| format!("Could not write M3U file: {error}"))
+                    }) {
+                    Ok(()) => self.set_toast(
+                        format!("Exported playlist to {}.", path.display()),
+                        false,
+                    ),
+                    Err(error) => self.set_toast(error, true),
+                }
+            }
 
             // Podcasts
             Message::PodcastSearchChanged(q) => self.podcast_query = q,
@@ -1871,6 +2212,7 @@ impl App {
                     if !playing {
                         self.flush_listening_time();
                     }
+                    self.broadcast_together_state();
                     return self.discord_sync_task();
                 }
                 Err(error) => self.set_toast(error, true),
@@ -1888,6 +2230,7 @@ impl App {
                 if self.playback_position > 4.0 {
                     if self.audio.seek(0.0).is_ok() {
                         self.playback_position = 0.0;
+                        self.broadcast_together_state();
                         return self.discord_sync_task();
                     }
                 } else if let Some(idx) = self.queue_index {
@@ -1902,6 +2245,7 @@ impl App {
                 Ok(()) => {
                     self.playback_position = seconds;
                     self.last_recorded_pos = seconds;
+                    self.broadcast_together_state();
                     return self.discord_sync_task();
                 }
                 Err(error) => self.set_toast(error, true),
@@ -1919,6 +2263,17 @@ impl App {
                     if let Ok(lyrics) = result {
                         self.lyrics = Some(lyrics);
                     }
+                }
+            }
+            Message::StreamReady(track, result) => {
+                if self.pending_stream_id.as_deref() != Some(track.id.as_str()) {
+                    return Task::none();
+                }
+                self.pending_stream_id = None;
+                self.stream_loading = false;
+                match result {
+                    Ok(bytes) => return self.start_resolved_track(track, Some(bytes)),
+                    Err(error) => self.set_toast(error, true),
                 }
             }
             Message::SponsorBlockLoaded(video_id, result) => {
@@ -2171,6 +2526,285 @@ impl App {
                         self.spotify_user_label = None;
                         self.spotify_manual_input.clear();
                         self.set_toast("Disconnected from Spotify.", false);
+                    }
+                }
+            }
+
+            // YouTube Music account
+            Message::YouTubeCookieChanged(cookie) => self.youtube_cookie_input = cookie,
+            Message::YouTubeConnect => {
+                let cookie = self.youtube_cookie_input.trim().to_string();
+                if cookie.is_empty() {
+                    self.set_toast("Paste a YouTube Music cookie header or SAPISID first.", true);
+                    return Task::none();
+                }
+                match ytmusic::configure_auth(Some(cookie.clone())) {
+                    Ok(status) => {
+                        if let Some(store) = &self.store {
+                            if let Err(error) = store.save_youtube_cookie(Some(&cookie)) {
+                                self.set_toast(error, true);
+                                return Task::none();
+                            }
+                        }
+                        self.youtube_connected =
+                            status["connected"].as_bool().unwrap_or(false);
+                        self.youtube_cookie_input.clear();
+                        self.set_toast(
+                            "Connected YouTube Music. Personalized feeds now use your session.",
+                            false,
+                        );
+                    }
+                    Err(error) => self.set_toast(error, true),
+                }
+            }
+            Message::YouTubeDisconnect => {
+                if let Err(error) = ytmusic::configure_auth(None) {
+                    self.set_toast(error, true);
+                } else {
+                    if let Some(store) = &self.store {
+                        let _ = store.save_youtube_cookie(None);
+                    }
+                    self.youtube_connected = false;
+                    self.youtube_cookie_input.clear();
+                    self.set_toast("Signed out of YouTube Music.", false);
+                }
+            }
+
+            // AI lyrics translation
+            Message::AiProviderSelected(provider) => {
+                self.ai_provider = ai::normalize_provider(Some(&provider)).to_string();
+                self.ai_model = ai::default_model(&self.ai_provider).to_string();
+            }
+            Message::AiModelChanged(model) => self.ai_model = model,
+            Message::AiLanguageChanged(language) => self.ai_language = language,
+            Message::AiApiKeyChanged(key) => self.ai_api_key_input = key,
+            Message::AiSaveConfig => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let input = json!({
+                    "provider": self.ai_provider,
+                    "apiKey": self.ai_api_key_input,
+                    "model": self.ai_model,
+                    "targetLanguage": self.ai_language
+                });
+                match store.save_ai_config(&input) {
+                    Ok(config) => {
+                        self.ai_provider = config["provider"]
+                            .as_str()
+                            .unwrap_or("openai")
+                            .to_string();
+                        self.ai_model = config["model"].as_str().unwrap_or_default().to_string();
+                        self.ai_language = config["targetLanguage"]
+                            .as_str()
+                            .unwrap_or("English")
+                            .to_string();
+                        self.ai_configured = config["configured"].as_bool().unwrap_or(false);
+                        self.ai_api_key_input.clear();
+                        self.set_toast(
+                            if self.ai_configured {
+                                "AI lyrics translation settings saved."
+                            } else {
+                                "AI settings saved. Add an API key to enable translation."
+                            },
+                            false,
+                        );
+                    }
+                    Err(error) => self.set_toast(error, true),
+                }
+            }
+            Message::TranslateLyrics => {
+                if self.lyrics_translating {
+                    return Task::none();
+                }
+                let lines = self.current_lyrics_lines();
+                if lines.is_empty() {
+                    self.set_toast("No lyrics are available to translate yet.", true);
+                    return Task::none();
+                }
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let config = match store.get_ai_config() {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.set_toast(error, true);
+                        return Task::none();
+                    }
+                };
+                if !config["configured"].as_bool().unwrap_or(false) {
+                    self.set_toast("Configure an AI API key in Settings first.", true);
+                    return Task::none();
+                }
+                self.lyrics_translating = true;
+                return Task::perform(
+                    async move { ai::translate_lyrics(&config, &lines, None).await },
+                    Message::LyricsTranslated,
+                );
+            }
+            Message::LyricsTranslated(result) => {
+                self.lyrics_translating = false;
+                match result {
+                    Ok(payload) => {
+                        let translated: Vec<String> = payload["translated"]
+                            .as_array()
+                            .map(|lines| {
+                                lines
+                                    .iter()
+                                    .map(|line| line.as_str().unwrap_or_default().to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if translated.is_empty() {
+                            self.set_toast("The AI provider returned no translation.", true);
+                        } else {
+                            self.translated_language = payload["language"]
+                                .as_str()
+                                .map(str::to_string);
+                            self.translated_lines = translated;
+                            self.show_translated_lyrics = true;
+                            let language = self
+                                .translated_language
+                                .clone()
+                                .unwrap_or_else(|| "target language".to_string());
+                            self.set_toast(format!("Lyrics translated into {language}."), false);
+                        }
+                    }
+                    Err(error) => self.set_toast(error, true),
+                }
+            }
+            Message::ToggleTranslatedLyrics => {
+                if !self.translated_lines.is_empty() {
+                    self.show_translated_lyrics = !self.show_translated_lyrics;
+                }
+            }
+
+            // Together Mode
+            Message::TogetherJoinChanged(input) => self.together_join_input = input,
+            Message::TogetherHost => match self.together_state.start_host(47820) {
+                Ok(payload) => {
+                    let url = payload["url"].as_str().unwrap_or("ws://127.0.0.1:47820");
+                    self.together_status = Some(format!("Hosting Together Mode at {url}."));
+                    self.sync_together_status();
+                    self.broadcast_together_state();
+                    self.set_toast(format!("Together Mode room ready at {url}."), false);
+                }
+                Err(error) => {
+                    self.together_status = Some(error.clone());
+                    self.set_toast(error, true);
+                }
+            },
+            Message::TogetherStopHost => {
+                self.together_state.stop_host();
+                self.together_hosting = false;
+                self.together_host_url = None;
+                self.together_clients = 0;
+                self.together_status = Some("Stopped hosting Together Mode room.".to_string());
+                self.set_toast("Stopped hosting Together Mode room.", false);
+            }
+            Message::TogetherJoin => {
+                let input = self.together_join_input.trim().to_string();
+                if input.is_empty() {
+                    self.set_toast("Enter a Together Mode address first.", true);
+                    return Task::none();
+                }
+                match self.together_state.join(&input) {
+                    Ok(_) => {
+                        self.together_status = Some(format!("Connected to room at {input}."));
+                        self.sync_together_status();
+                        self.set_toast(format!("Joined Together Mode room at {input}."), false);
+                    }
+                    Err(error) => {
+                        self.together_status = Some(error.clone());
+                        self.set_toast(error, true);
+                    }
+                }
+            }
+            Message::TogetherLeave => {
+                self.together_state.leave();
+                self.together_connected_url = None;
+                self.together_remote_state = None;
+                self.together_status = Some("Left Together Mode room.".to_string());
+                self.set_toast("Left Together Mode room.", false);
+            }
+            Message::TogetherTick => {
+                if self.together_hosting {
+                    self.broadcast_together_state();
+                }
+                let was_connected = self.together_connected_url.is_some();
+                self.sync_together_status();
+                if was_connected && self.together_connected_url.is_none() && self.together_status.is_none() {
+                    self.together_status = Some("Together Mode host disconnected.".to_string());
+                }
+            }
+
+            // Backups
+            Message::ExportBackup => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Export TuneRust backup")
+                    .set_file_name("tunerust-backup.json")
+                    .add_filter("TuneRust Backup", &["json"])
+                    .save_file()
+                else {
+                    return Task::none();
+                };
+                match store
+                    .export_backup()
+                    .and_then(|payload| {
+                        serde_json::to_vec_pretty(&payload)
+                            .map_err(|error| format!("Could not encode backup: {error}"))
+                    })
+                    .and_then(|contents| {
+                        std::fs::write(&path, contents)
+                            .map_err(|error| format!("Could not write backup file: {error}"))
+                    }) {
+                    Ok(()) => {
+                        let status = format!("Exported backup to {}.", path.display());
+                        self.backup_status = Some(status.clone());
+                        self.set_toast(status, false);
+                    }
+                    Err(error) => {
+                        self.backup_status = Some(error.clone());
+                        self.set_toast(error, true);
+                    }
+                }
+            }
+            Message::ImportBackup => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import TuneRust backup")
+                    .add_filter("TuneRust Backup", &["json"])
+                    .pick_file()
+                else {
+                    return Task::none();
+                };
+                let result = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("Could not read backup file: {error}"))
+                    .and_then(|contents| {
+                        serde_json::from_str::<Value>(&contents)
+                            .map_err(|error| format!("Backup file is not valid JSON: {error}"))
+                    })
+                    .and_then(|payload| store.import_backup(&payload));
+                match result {
+                    Ok(summary) => {
+                        self.reload_store_state();
+                        let status = format!(
+                            "Restored {} favorites, {} playlists, and {} podcasts.",
+                            summary["favorites"].as_u64().unwrap_or(0),
+                            summary["playlists"].as_u64().unwrap_or(0),
+                            summary["podcasts"].as_u64().unwrap_or(0)
+                        );
+                        self.backup_status = Some(status.clone());
+                        self.set_toast(status, false);
+                    }
+                    Err(error) => {
+                        self.backup_status = Some(error.clone());
+                        self.set_toast(error, true);
                     }
                 }
             }
@@ -2779,6 +3413,7 @@ impl App {
                 duration: 0.0,
                 source: "youtube".to_string(),
                 path: None,
+                stream_url: None,
             })
         } else {
             Message::OpenCollection(origin, item.clone())
@@ -3341,6 +3976,10 @@ impl App {
                                     .padding([6, 14])
                                     .style(secondary_button_style(p, false))
                                     .on_press(Message::AddCurrentToPlaylist(pl_id.clone())),
+                                button(text("Export M3U").size(12))
+                                    .padding([6, 14])
+                                    .style(secondary_button_style(p, false))
+                                    .on_press(Message::ExportM3u(pl_id.clone())),
                                 button(text("Delete").size(12))
                                     .padding([6, 14])
                                     .style(danger_button_style(p))
@@ -3388,6 +4027,10 @@ impl App {
                             .padding([10, 18])
                             .style(primary_button_style(p, 10.0))
                             .on_press(Message::CreatePlaylist),
+                        button(text("Import M3U").size(12))
+                            .padding([10, 14])
+                            .style(secondary_button_style(p, false))
+                            .on_press(Message::ImportM3u),
                     ]
                     .spacing(10),
                 );
@@ -3415,6 +4058,10 @@ impl App {
                                         .padding([6, 14])
                                         .style(secondary_button_style(p, false))
                                         .on_press(Message::OpenPlaylist(Some(pl_id.clone()))),
+                                    button(text("Export M3U").size(12))
+                                        .padding([6, 12])
+                                        .style(secondary_button_style(p, false))
+                                        .on_press(Message::ExportM3u(pl_id.clone())),
                                     button(text("Delete").size(12))
                                         .padding([6, 12])
                                         .style(danger_button_style(p))
@@ -3480,23 +4127,25 @@ impl App {
                 .style(move |_| card_style(p, 14.0)),
             );
             if let Some(episodes) = feed["episodes"].as_array() {
-                let mut ep_col = column![].spacing(8);
-                for ep in episodes.iter().take(40) {
+                let episode_tracks: Vec<Track> = episodes
+                    .iter()
+                    .take(40)
+                    .filter_map(|ep| podcast_track(ep, show))
+                    .collect();
+                let mut ep_col = column![].spacing(6);
+                for (idx, track) in episode_tracks.iter().enumerate() {
+                    ep_col = ep_col.push(self.track_row(
+                        track,
+                        episode_tracks.clone(),
+                        idx,
+                        p,
+                    ));
+                }
+                if episode_tracks.is_empty() {
                     ep_col = ep_col.push(
-                        container(
-                            column![
-                                text(ep["title"].as_str().unwrap_or("Untitled episode").to_string())
-                                    .size(13)
-                                    .color(p.on_surface),
-                                text(ep["pubDate"].as_str().unwrap_or_default().to_string())
-                                    .size(11)
-                                    .color(p.on_surface_variant),
-                            ]
-                            .spacing(3),
-                        )
-                        .width(Length::Fill)
-                        .padding([10, 14])
-                        .style(move |_| card_style(p, 10.0)),
+                        text("No audio episodes found in this feed.")
+                            .size(13)
+                            .color(p.on_surface_variant),
                     );
                 }
                 content = content.push(ep_col);
@@ -3839,7 +4488,301 @@ impl App {
                 .padding(18)
                 .style(move |_| card_style(p, 14.0));
 
-                column![discord_card, listenbrainz_card, librefm_card]
+                let youtube_body: Element<'_, Message> = if self.youtube_connected {
+                    row![
+                        text("Signed in with an authenticated InnerTube session.")
+                            .size(13)
+                            .color(p.primary)
+                            .width(Length::Fill),
+                        button(text("Sign out").size(12))
+                            .padding([7, 14])
+                            .style(danger_button_style(p))
+                            .on_press(Message::YouTubeDisconnect),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    column![
+                        text("Optional: paste the Cookie header from music.youtube.com (or a SAPISID / __Secure-3PAPISID value) to personalize feeds and signed-in playback. The credential stays in your local data file and is hidden from backups.")
+                            .size(11)
+                            .color(p.on_surface_variant),
+                        text_input(
+                            "Cookie header (include SAPISID) or SAPISID value",
+                            &self.youtube_cookie_input,
+                        )
+                        .secure(true)
+                        .padding([9, 12])
+                        .style(input_style(p))
+                        .on_input(Message::YouTubeCookieChanged)
+                        .on_submit(Message::YouTubeConnect),
+                        button(text("Connect YouTube Music").size(12))
+                            .padding([8, 16])
+                            .style(primary_button_style(p, 10.0))
+                            .on_press(Message::YouTubeConnect),
+                    ]
+                    .spacing(8)
+                    .into()
+                };
+                let youtube_card = container(
+                    column![
+                        text("YouTube Music Account").size(15).color(p.on_surface),
+                        text("Sign in for personalized YouTube Music searches and home feeds.")
+                            .size(12)
+                            .color(p.on_surface_variant),
+                        youtube_body,
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fill)
+                .padding(18)
+                .style(move |_| card_style(p, 14.0));
+
+                let provider_row = row(ai::PROVIDERS
+                    .iter()
+                    .map(|provider| {
+                        let label = match *provider {
+                            "openrouter" => "OpenRouter",
+                            "gemini" => "Google Gemini",
+                            _ => "OpenAI",
+                        };
+                        button(text(label).size(12))
+                            .padding([7, 14])
+                            .style(secondary_button_style(p, self.ai_provider == *provider))
+                            .on_press(Message::AiProviderSelected((*provider).to_string()))
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, Message>>>())
+                .spacing(8);
+                let ai_card = container(
+                    column![
+                        text("AI Lyrics Translation").size(15).color(p.on_surface),
+                        text("Translate lyrics with your own OpenAI, OpenRouter, or Google Gemini API key. The key is stored locally and never shown in the UI or exports.")
+                            .size(12)
+                            .color(p.on_surface_variant),
+                        text("PROVIDER").size(9).color(p.on_surface_variant),
+                        provider_row,
+                        row![
+                            text_input("Model", &self.ai_model)
+                                .padding([9, 12])
+                                .style(input_style(p))
+                                .on_input(Message::AiModelChanged)
+                                .width(Length::FillPortion(3)),
+                            text_input("Target language", &self.ai_language)
+                                .padding([9, 12])
+                                .style(input_style(p))
+                                .on_input(Message::AiLanguageChanged)
+                                .width(Length::FillPortion(2)),
+                        ]
+                        .spacing(10),
+                        text_input(
+                            "API key (leave blank to keep the existing key)",
+                            &self.ai_api_key_input,
+                        )
+                        .secure(true)
+                        .padding([9, 12])
+                        .style(input_style(p))
+                        .on_input(Message::AiApiKeyChanged),
+                        row![
+                            button(text("Save AI Settings").size(12))
+                                .padding([8, 16])
+                                .style(primary_button_style(p, 10.0))
+                                .on_press(Message::AiSaveConfig),
+                            text(if self.ai_configured {
+                                "API key configured"
+                            } else {
+                                "No API key configured"
+                            })
+                            .size(11)
+                            .color(if self.ai_configured {
+                                p.primary
+                            } else {
+                                p.on_surface_variant
+                            }),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fill)
+                .padding(18)
+                .style(move |_| card_style(p, 14.0));
+
+                column![discord_card, listenbrainz_card, librefm_card, youtube_card, ai_card]
+                    .spacing(14)
+                    .into()
+            }
+            SettingsTab::Data => {
+                let host_button: Element<'_, Message> = if self.together_hosting {
+                    button(text("Stop Hosting").size(12))
+                        .padding([8, 16])
+                        .style(danger_button_style(p))
+                        .on_press(Message::TogetherStopHost)
+                        .into()
+                } else {
+                    button(text("Host Room").size(12))
+                        .padding([8, 16])
+                        .style(primary_button_style(p, 10.0))
+                        .on_press(Message::TogetherHost)
+                        .into()
+                };
+                let mut together_col = column![
+                    row![
+                        column![
+                            text("Together Mode (LAN Sync)").size(15).color(p.on_surface),
+                            text("Host or join a synchronized listening room over LAN or VPN using the built-in WebSocket server.")
+                                .size(12)
+                                .color(p.on_surface_variant),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        host_button,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10);
+                if self.together_hosting {
+                    if let Some(url) = &self.together_host_url {
+                        together_col = together_col.push(
+                            container(
+                                row![
+                                    text(url.clone()).size(12).color(p.on_surface),
+                                    horizontal_space(),
+                                    text(format!(
+                                        "{} listener{} connected",
+                                        self.together_clients,
+                                        if self.together_clients == 1 { "" } else { "s" }
+                                    ))
+                                    .size(11)
+                                    .color(p.primary),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([10, 14])
+                            .style(move |_| card_style(p, 10.0)),
+                        );
+                    }
+                }
+                let join_button: Element<'_, Message> = if self.together_connected_url.is_some() {
+                    button(text("Leave Room").size(12))
+                        .padding([8, 14])
+                        .style(secondary_button_style(p, false))
+                        .on_press(Message::TogetherLeave)
+                        .into()
+                } else {
+                    button(text("Join Room").size(12))
+                        .padding([8, 14])
+                        .style(secondary_button_style(p, false))
+                        .on_press(Message::TogetherJoin)
+                        .into()
+                };
+                together_col = together_col.push(
+                    row![
+                        text_input("ws://192.168.x.x:47820", &self.together_join_input)
+                            .padding([9, 12])
+                            .style(input_style(p))
+                            .on_input(Message::TogetherJoinChanged)
+                            .on_submit(Message::TogetherJoin)
+                            .width(Length::Fill),
+                        join_button,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+                if let Some(status) = &self.together_status {
+                    together_col = together_col.push(text(status.clone()).size(12).color(p.primary));
+                }
+                if let Some(remote) = &self.together_remote_state {
+                    let title = remote["track"]["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or("Nothing playing yet");
+                    let artist = remote["track"]["artist"].as_str().unwrap_or("");
+                    let playing = remote["isPlaying"].as_bool().unwrap_or(false);
+                    let position = format_time(remote["position"].as_f64().unwrap_or(0.0) as f32);
+                    together_col = together_col.push(
+                        container(
+                            column![
+                                text("ROOM PLAYBACK").size(9).color(p.primary),
+                                text(title.to_string()).size(14).color(p.on_surface),
+                                text(format!(
+                                    "{} · {} · {}",
+                                    if artist.is_empty() { "Unknown artist" } else { artist },
+                                    if playing { "Playing" } else { "Paused" },
+                                    position
+                                ))
+                                .size(12)
+                                .color(p.on_surface_variant),
+                            ]
+                            .spacing(4),
+                        )
+                        .width(Length::Fill)
+                        .padding([10, 14])
+                        .style(move |_| card_style(p, 10.0)),
+                    );
+                }
+                let together_card = container(together_col)
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(move |_| card_style(p, 14.0));
+
+                let mut backup_col = column![
+                    row![
+                        column![
+                            text("Backup & Restore").size(15).color(p.on_surface),
+                            text("Export or merge favorites, playlists, listening stats, and podcast subscriptions. Credentials are excluded from backups.")
+                                .size(12)
+                                .color(p.on_surface_variant),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("Export JSON").size(12))
+                            .padding([8, 14])
+                            .style(primary_button_style(p, 10.0))
+                            .on_press(Message::ExportBackup),
+                        button(text("Import JSON").size(12))
+                            .padding([8, 14])
+                            .style(secondary_button_style(p, false))
+                            .on_press(Message::ImportBackup),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10);
+                if let Some(status) = &self.backup_status {
+                    backup_col = backup_col.push(text(status.clone()).size(12).color(p.primary));
+                }
+                let backup_card = container(backup_col)
+                    .width(Length::Fill)
+                    .padding(18)
+                    .style(move |_| card_style(p, 14.0));
+
+                let m3u_card = container(
+                    row![
+                        column![
+                            text("M3U Playlists").size(15).color(p.on_surface),
+                            text("Import M3U/M3U8 playlists from Library → Playlists, and export any playlist as M3U8.")
+                                .size(12)
+                                .color(p.on_surface_variant),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("Import M3U").size(12))
+                            .padding([8, 14])
+                            .style(secondary_button_style(p, false))
+                            .on_press(Message::ImportM3u),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(18)
+                .style(move |_| card_style(p, 14.0));
+
+                column![together_card, backup_card, m3u_card]
                     .spacing(14)
                     .into()
             }
@@ -3921,10 +4864,11 @@ impl App {
                     text(format!(
                         "{} · {}",
                         track.artist,
-                        track.album.as_deref().unwrap_or(if track.source == "youtube" {
-                            "YouTube Music"
-                        } else {
-                            "Local file"
+                        track.album.as_deref().unwrap_or(match track.source.as_str() {
+                            "youtube" => "YouTube Music",
+                            "podcast" => "Podcast",
+                            "spotify" => "Spotify",
+                            _ => "Local file",
                         })
                     ))
                     .size(11)
@@ -4086,24 +5030,88 @@ impl App {
         .align_x(Alignment::Center)
         .width(Length::FillPortion(2));
 
-        let mut lyrics_col = column![
-            text("SYNCED LYRICS").size(10).color(p.primary),
+        let showing_translation =
+            self.show_translated_lyrics && !self.translated_lines.is_empty();
+        let mut lyrics_header = row![
+            text(if showing_translation {
+                format!(
+                    "TRANSLATED LYRICS · {}",
+                    self.translated_language
+                        .as_deref()
+                        .unwrap_or("AI")
+                        .to_uppercase()
+                )
+            } else {
+                "SYNCED LYRICS".to_string()
+            })
+            .size(10)
+            .color(p.primary),
+            horizontal_space(),
         ]
-        .spacing(10);
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if !self.translated_lines.is_empty() {
+            lyrics_header = lyrics_header.push(
+                button(
+                    text(if self.show_translated_lyrics {
+                        "Original"
+                    } else {
+                        "Translation"
+                    })
+                    .size(10),
+                )
+                .padding([4, 10])
+                .style(secondary_button_style(p, self.show_translated_lyrics))
+                .on_press(Message::ToggleTranslatedLyrics),
+            );
+        }
+        if self.lyrics.is_some() {
+            lyrics_header = lyrics_header.push(
+                button(
+                    text(if self.lyrics_translating {
+                        "Translating..."
+                    } else {
+                        "Translate with AI"
+                    })
+                    .size(10),
+                )
+                .padding([4, 10])
+                .style(secondary_button_style(p, false))
+                .on_press_maybe(if !self.lyrics_translating {
+                    Some(Message::TranslateLyrics)
+                } else {
+                    None
+                }),
+            );
+        }
+        let mut lyrics_col = column![lyrics_header].spacing(10);
 
         if let Some(lyrics) = &self.lyrics {
             let synced = lyrics["synced"].as_array().cloned().unwrap_or_default();
             if synced.is_empty() {
-                let plain = lyrics["plain"]
+                let original_plain = lyrics["plain"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("No lyrics found for this track.");
+                let plain = if showing_translation {
+                    self.translated_lines.join("\n")
+                } else {
+                    original_plain.to_string()
+                };
                 lyrics_col = lyrics_col.push(text(plain).size(14).color(p.on_surface_variant));
             } else {
                 let active = current_lyric_index(&synced, self.playback_position);
                 for (i, line) in synced.iter().enumerate() {
                     let ts = line["time"].as_f64().unwrap_or(0.0) as f32;
-                    let txt = line["text"].as_str().unwrap_or_default().to_string();
+                    let original = line["text"].as_str().unwrap_or_default();
+                    let txt = if showing_translation {
+                        self.translated_lines
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| original.to_string())
+                    } else {
+                        original.to_string()
+                    };
                     let is_active = Some(i) == active;
                     lyrics_col = lyrics_col.push(
                         button(
@@ -4254,6 +5262,59 @@ fn open_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn resource_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+async fn resolve_youtube_audio(video_id: &str, resource_dir: &std::path::Path) -> Result<Vec<u8>, String> {
+    let resolved = ytmusic::stream_url(&Value::String(video_id.to_string()), resource_dir).await?;
+    let url = resolved["url"]
+        .as_str()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .ok_or_else(|| "YouTube Music did not return a playable stream URL.".to_string())?;
+    fetch_audio_bytes(url).await
+}
+
+async fn fetch_audio_bytes(url: &str) -> Result<Vec<u8>, String> {
+    const MAX_STREAM_BYTES: usize = 512 * 1024 * 1024;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(concat!("TuneRust/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| format!("Could not create audio stream client: {error}"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("Could not open the audio stream: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Audio stream returned HTTP {}.", response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > MAX_STREAM_BYTES)
+    {
+        return Err("Audio stream is too large to play.".to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("Could not read the audio stream: {error}"))?
+    {
+        if bytes.len() + chunk.len() > MAX_STREAM_BYTES {
+            return Err("Audio stream is too large to play.".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn fetch_artwork_bytes(url: &str) -> Option<Vec<u8>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -4354,6 +5415,46 @@ fn track_from_yt(item: &Value) -> Option<Track> {
         duration: item["duration"].as_f64().unwrap_or(0.0),
         source: "youtube".to_string(),
         path: None,
+        stream_url: None,
+    })
+}
+
+fn podcast_track(episode: &Value, show: &Value) -> Option<Track> {
+    let audio_url = episode["audioUrl"]
+        .as_str()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))?
+        .to_string();
+    let title = episode["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Untitled episode")
+        .to_string();
+    let show_title = episode["showTitle"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| show["title"].as_str())
+        .unwrap_or("Podcast")
+        .to_string();
+    let thumbnail = episode["thumbnail"]
+        .as_str()
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| show["artwork"].as_str())
+        .map(str::to_string);
+    let id = episode["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("podcast:{audio_url}"));
+    Some(Track {
+        id,
+        title,
+        artist: show_title,
+        album: show["author"].as_str().map(str::to_string),
+        thumbnail,
+        duration: episode["duration"].as_f64().unwrap_or(0.0),
+        source: "podcast".to_string(),
+        path: None,
+        stream_url: Some(audio_url),
     })
 }
 
@@ -4401,6 +5502,7 @@ fn track_from_metadata(metadata: &Value) -> Result<Track, String> {
         duration: metadata["duration"].as_f64().unwrap_or_default(),
         source: "local".to_string(),
         path: Some(path),
+        stream_url: None,
     })
 }
 

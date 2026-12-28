@@ -1,4 +1,4 @@
-# TuneRust
+﻿# TuneRust
 
 > **A standalone desktop music player inspired by ArchiveTune, built as a native Rust + Iced application (release 1.3.1).**
 
@@ -19,20 +19,17 @@ The native desktop app provides:
 * Signal Design themes: Signal Dark, AMOLED Black, and Clean Light
 * Desktop sidebar, player footer, MiniPlayer, and full Now Playing overlay
 * Local library scanning and metadata, favorites, playlists, and queue controls
-* Local audio playback with `rodio`, seeking, volume, and auto-advance
-* Synced LRCLIB lyrics and SponsorBlock lookups
-* YouTube Music search, home/category feeds, collection drill-down, and stream resolution helpers
-* Podcast search/RSS feeds, Marketplace catalog, and local monthly/yearly listening recaps
+* Local audio playback and HTTP audio streaming into `rodio` for YouTube Music tracks and podcast episodes, with seeking, volume, and auto-advance
+* Synced LRCLIB lyrics (with optional AI translation) and SponsorBlock lookups
+* YouTube Music search, home/category feeds, collection drill-down, stream resolution, and optional account sign-in via a YouTube Music cookie header / `SAPISID`
+* Podcast search/RSS feeds with episode playback, Marketplace catalog, and local monthly/yearly listening recaps
 * ListenBrainz user-token connection and Libre.fm account connection, both with Now Playing updates and scrobbling (free services, no API key or secret required)
 * Spotify connection with native browser OAuth (PKCE) or Spotify Web Player `sp_dc` cookie / Bearer token sign-in, with credentials stored in `library-data.json`
+* AI lyrics translation using your own OpenAI, OpenRouter, or Google Gemini API key (stored locally and excluded from exports)
+* Together Mode: LAN/VPN listening rooms with a built-in WebSocket host and joinable client
+* JSON backup/restore (favorites, playlists, stats, podcasts) and M3U/M3U8 playlist import/export
 * Discord Rich Presence with a persistent IPC connection (build/runtime `DISCORD_CLIENT_ID`)
 * GitHub release update checks
-
-Still in progress for the native app:
-
-* HTTP audio streaming into `rodio` for YouTube Music and podcasts
-* YouTube Music account sign-in
-* AI translation, Together Mode, backups, and M3U import/export
 
 The repository previously shipped a React/TypeScript + Tauri build. That frontend and the legacy Electron reference implementation have been removed; releases are now built from the Rust sources only.
 
@@ -50,6 +47,20 @@ Open **Spotify** in the sidebar to connect your account either way:
 * **Connect Web Player** — paste an `sp_dc` cookie from `open.spotify.com` (browser Developer Tools → Application → Cookies) or a Bearer access token.
 
 The resulting session is saved in `library-data.json` and can be cleared at any time with **Disconnect**. Existing sessions from earlier builds are picked up automatically. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
+
+### YouTube Music account
+
+Public YouTube Music search and playback work without an account. To use a signed-in session in **Settings → Integrations → YouTube Music Account**, paste the `Cookie` request header from `music.youtube.com` (or just its `SAPISID` / `__Secure-3PAPISID` value). TuneRust signs its InnerTube requests with a `SAPISIDHASH` authorization header, stores the cookie locally, and hides it from the UI state and backups. Sign out at any time to return to anonymous requests.
+
+### AI lyrics translation
+
+Open a track's **Now Playing** overlay and choose **Translate with AI**. Configure a provider (OpenAI, OpenRouter, or Google Gemini), model, target language, and API key in **Settings → Integrations → AI Lyrics Translation**. Translation requests go directly from the desktop app to the provider you configured; the API key is kept in your local data file, never shown back in the UI, and excluded from backups.
+
+### Together Mode, backups, and M3U
+
+* **Together Mode (Settings → Data & Sync)** hosts a LAN/VPN WebSocket room on port `47820` and broadcasts the current track, play/pause state, and playback position once per second. Enter the host address on another TuneRust instance to join and follow the room state.
+* **Backup & Restore** exports favorites, playlists, listening stats, and podcast subscriptions to JSON and merges them back by id without overwriting existing data. Account credentials are never included.
+* **M3U import/export** is available under **Library → Playlists** (import `M3U`/`M3U8` files and export any playlist), preserving YouTube links, local paths, and stream URLs.
 
 ### Scrobbling
 
@@ -108,6 +119,8 @@ TunerRust/
 │   │   ├── librefm.rs         # Libre.fm (GNU FM) session auth, Now Playing & scrobbling helpers
 │   │   ├── spotify.rs         # Saved Spotify session, OAuth & GraphQL helpers
 │   │   ├── ytmusic.rs         # YouTube Music InnerTube & yt-dlp resolver
+│   │   ├── ai.rs              # User-configured AI lyrics translation
+│   │   ├── together.rs        # Together Mode LAN WebSocket host/client
 │   │   ├── library.rs         # Local audio scanner & metadata (lofty)
 │   │   ├── lyrics.rs          # LRCLIB synced lyrics lookup
 │   │   ├── podcasts.rs        # Apple Podcasts search & RSS parser

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod ai;
 mod discord;
 mod iced_app;
 mod librefm;
@@ -11,6 +12,7 @@ mod podcasts;
 mod sponsorblock;
 mod spotify;
 mod storage;
+mod together;
 mod updates;
 mod ytmusic;
 

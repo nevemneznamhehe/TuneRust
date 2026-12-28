@@ -1,12 +1,97 @@
 use reqwest::Client;
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::{
     collections::HashSet,
     env,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Clone)]
+struct YouTubeAuth {
+    cookie: String,
+    sapisid: String,
+}
+
+static AUTH: OnceLock<Mutex<Option<YouTubeAuth>>> = OnceLock::new();
+
+fn auth_cell() -> &'static Mutex<Option<YouTubeAuth>> {
+    AUTH.get_or_init(|| Mutex::new(None))
+}
+
+fn parse_cookie_header(raw: &str) -> Result<YouTubeAuth, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Paste your YouTube Music cookie header first.".to_string());
+    }
+    if raw.len() > 32_768 || raw.chars().any(char::is_control) {
+        return Err("The YouTube Music cookie header is invalid.".to_string());
+    }
+    let looks_like_header = raw.contains(';')
+        || raw
+            .split_once('=')
+            .is_some_and(|(name, _)| {
+                name.trim().eq_ignore_ascii_case("SAPISID")
+                    || name.trim().eq_ignore_ascii_case("__Secure-3PAPISID")
+            });
+    let raw = if looks_like_header {
+        raw.to_string()
+    } else {
+        format!("SAPISID={raw}")
+    };
+    let mut sapisid = None;
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = pair.split_once('=') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("SAPISID")
+                || name.eq_ignore_ascii_case("__Secure-3PAPISID")
+            {
+                if !value.is_empty() {
+                    sapisid = Some(value.to_string());
+                }
+            }
+        }
+    }
+    let sapisid = sapisid.ok_or_else(|| {
+        "The cookie header must include a SAPISID or __Secure-3PAPISID cookie.".to_string()
+    })?;
+    Ok(YouTubeAuth {
+        cookie: raw,
+        sapisid,
+    })
+}
+
+fn authorization_header(auth: &YouTubeAuth, timestamp: u64) -> String {
+    let digest = Sha1::digest(format!("{timestamp} {} https://music.youtube.com", auth.sapisid).as_bytes());
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("SAPISIDHASH {timestamp}_{hex}")
+}
+
+fn current_auth() -> Option<YouTubeAuth> {
+    auth_cell().lock().ok().and_then(|auth| auth.clone())
+}
+
+pub fn configure_auth(cookie: Option<String>) -> Result<Value, String> {
+    let next = match cookie {
+        Some(cookie) => Some(parse_cookie_header(&cookie)?),
+        None => None,
+    };
+    *auth_cell()
+        .lock()
+        .map_err(|_| "YouTube Music session lock was poisoned".to_string())? = next;
+    Ok(account_status())
+}
 
 const WEB_REMIX_VERSION: &str = "1.20250204.01.00";
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -37,12 +122,26 @@ async fn post_inner_tube(endpoint: &str, body: &Value, user_agent: &str) -> Resu
     } else {
         format!("{INNER_TUBE_BASE}/{endpoint}?prettyPrint=false")
     };
-    let response = client()?
-        .post(url)
+    let mut request = client()?
+        .post(url.clone())
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
         .header("Content-Type", "application/json")
-        .header("User-Agent", user_agent)
+        .header("User-Agent", user_agent);
+    if url.contains("music.youtube.com") {
+        if let Some(auth) = current_auth() {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let authorization = authorization_header(&auth, timestamp);
+            request = request
+                .header("Cookie", auth.cookie)
+                .header("Authorization", authorization)
+                .header("X-Origin", "https://music.youtube.com");
+        }
+    }
+    let response = request
         .json(body)
         .send()
         .await
@@ -732,22 +831,27 @@ async fn resolve_with_yt_dlp(video_id: &str, resource_dir: &Path) -> Result<Stri
             .to_string()
     })?;
     let video_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let cookie = current_auth().map(|auth| auth.cookie);
     let output = tokio::task::spawn_blocking(move || {
-        hidden_command(executable)
-            .args([
-                "--no-playlist",
-                "--format",
-                "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-                "--get-url",
-                "--quiet",
-                "--socket-timeout",
-                "15",
-                "--retries",
-                "1",
-                "--extractor-retries",
-                "1",
-                &video_url,
-            ])
+        let mut command = hidden_command(executable);
+        command.args([
+            "--no-playlist",
+            "--format",
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "--get-url",
+            "--quiet",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "1",
+            "--extractor-retries",
+            "1",
+        ]);
+        if let Some(cookie) = cookie {
+            command.args(["--add-header", &format!("Cookie: {cookie}")]);
+        }
+        command
+            .arg(&video_url)
             .output()
             .map_err(|error| format!("Could not start yt-dlp: {error}"))
     })
@@ -874,18 +978,31 @@ pub async fn stream_url(video_id: &Value, resource_dir: &Path) -> Result<Value, 
     }
 }
 
-pub async fn account_status() -> Value {
-    json!({"connected": false})
-}
-
-pub fn account_login() -> Value {
-    json!({"ok": false, "error": "YouTube Music account sign-in is not implemented yet. Public search and playback do not require sign-in."})
+pub fn account_status() -> Value {
+    json!({"connected": current_auth().is_some()})
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_duration, parse_track, parse_yt_dlp_output, search_tracks_from_response};
+    use super::{
+        authorization_header, parse_cookie_header, parse_duration, parse_track,
+        parse_yt_dlp_output, search_tracks_from_response,
+    };
     use serde_json::json;
+
+    #[test]
+    fn parses_cookie_header_and_builds_sapisidhash_authorization() {
+        let auth = parse_cookie_header("SID=abc; SAPISID=private-sid; HSID=def").unwrap();
+        assert_eq!(auth.sapisid, "private-sid");
+        assert_eq!(auth.cookie, "SID=abc; SAPISID=private-sid; HSID=def");
+        let header = authorization_header(&auth, 1700000000);
+        assert!(header.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(header.split('_').nth(1).map(str::len), Some(40));
+        let bare = parse_cookie_header("private-sid==").unwrap();
+        assert_eq!(bare.sapisid, "private-sid==");
+        assert!(parse_cookie_header("SID=abc; HSID=def").is_err());
+        assert!(parse_cookie_header("").is_err());
+    }
 
     #[test]
     fn parses_youtube_music_track_metadata() {

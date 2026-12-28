@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -42,6 +42,8 @@ impl Store {
                     preferences.remove("spotifyAccessToken");
                     preferences.remove("spotifyRefreshToken");
                     preferences.remove("spotifySpDc");
+                    preferences.remove("youtubeCookie");
+                    preferences.remove("aiApiKey");
                 }
                 state
             })
@@ -107,6 +109,271 @@ impl Store {
         } else {
             Ok(Some((username.to_string(), session_key.to_string())))
         }
+    }
+
+    pub fn get_youtube_cookie(&self) -> Result<Option<String>, String> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| "Library data lock was poisoned".to_string())?;
+        Ok(data
+            .pointer("/preferences/youtubeCookie")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cookie| !cookie.is_empty())
+            .map(str::to_string))
+    }
+
+    pub fn save_youtube_cookie(&self, cookie: Option<&str>) -> Result<Value, String> {
+        let trimmed = cookie.map(str::trim).filter(|cookie| !cookie.is_empty());
+        self.update(|data| {
+            let preferences = data["preferences"]
+                .as_object_mut()
+                .ok_or_else(|| "Preferences have invalid data".to_string())?;
+            match trimmed {
+                Some(cookie) => {
+                    preferences.insert("youtubeCookie".into(), Value::String(cookie.to_string()));
+                }
+                None => {
+                    preferences.remove("youtubeCookie");
+                }
+            }
+            Ok(Value::Null)
+        })?;
+        Ok(json!({"connected": trimmed.is_some()}))
+    }
+
+    pub fn get_ai_config(&self) -> Result<Value, String> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| "Library data lock was poisoned".to_string())?;
+        Ok(crate::ai::config_from_preferences(&data["preferences"]))
+    }
+
+    pub fn save_ai_config(&self, input: &Value) -> Result<Value, String> {
+        let current = self.get_ai_config()?;
+        let next = crate::ai::merge_config_input(input, &current);
+        self.update(|data| {
+            let preferences = data["preferences"]
+                .as_object_mut()
+                .ok_or_else(|| "Preferences have invalid data".to_string())?;
+            preferences.insert("aiProvider".into(), next["provider"].clone());
+            preferences.insert("aiApiKey".into(), next["apiKey"].clone());
+            preferences.insert("aiModel".into(), next["model"].clone());
+            preferences.insert(
+                "aiTargetLanguage".into(),
+                next["targetLanguage"].clone(),
+            );
+            Ok(Value::Null)
+        })?;
+        Ok(crate::ai::public_config(&next))
+    }
+
+    pub fn export_backup(&self) -> Result<Value, String> {
+        let library = self.get_state()?;
+        let podcasts = library["podcastSubscriptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        Ok(json!({
+            "app": "TuneRust",
+            "backupVersion": 1,
+            "exportedAt": now_millis(),
+            "library": library,
+            "podcasts": podcasts
+        }))
+    }
+
+    pub fn import_backup(&self, backup: &Value) -> Result<Value, String> {
+        let library = backup.get("library").unwrap_or(backup);
+        if !library.is_object() {
+            return Err("Invalid backup format".to_string());
+        }
+        let podcasts = backup
+            .get("podcasts")
+            .or_else(|| library.get("podcastSubscriptions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        self.update(|data| {
+            let mut existing_favorites: HashSet<String> = data["favorites"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["id"].as_str().map(str::to_string))
+                .collect();
+            let mut favorites = data["favorites"].as_array().cloned().unwrap_or_default();
+            for favorite in library["favorites"].as_array().into_iter().flatten() {
+                if let Some(id) = favorite["id"].as_str() {
+                    if existing_favorites.insert(id.to_string()) {
+                        favorites.push(favorite.clone());
+                    }
+                }
+            }
+            data["favorites"] = Value::Array(favorites);
+
+            let mut existing_playlists: HashSet<String> = data["playlists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["id"].as_str().map(str::to_string))
+                .collect();
+            let mut playlists = data["playlists"].as_array().cloned().unwrap_or_default();
+            for playlist in library["playlists"].as_array().into_iter().flatten() {
+                if let Some(id) = playlist["id"].as_str() {
+                    if playlist["name"].is_string() && existing_playlists.insert(id.to_string()) {
+                        playlists.push(playlist.clone());
+                    }
+                }
+            }
+            data["playlists"] = Value::Array(playlists);
+
+            if let Some(incoming_stats) = library["playStats"].as_object() {
+                let stats = data["playStats"]
+                    .as_object_mut()
+                    .ok_or_else(|| "Listening statistics have invalid data".to_string())?;
+                for (key, incoming) in incoming_stats {
+                    if !incoming["track"].is_object() {
+                        continue;
+                    }
+                    match stats.get_mut(key) {
+                        Some(existing) if existing["track"].is_object() => {
+                            let existing_count = existing["playCount"].as_u64().unwrap_or(0);
+                            let incoming_count = incoming["playCount"].as_u64().unwrap_or(0);
+                            existing["playCount"] = json!(existing_count.max(incoming_count));
+                            let existing_time = existing["lastPlayedAt"].as_u64().unwrap_or(0);
+                            let incoming_time = incoming["lastPlayedAt"].as_u64().unwrap_or(0);
+                            existing["lastPlayedAt"] = json!(existing_time.max(incoming_time));
+                        }
+                        _ => {
+                            stats.insert(key.clone(), incoming.clone());
+                        }
+                    }
+                }
+            }
+
+            let current_total = data["totalListeningSeconds"].as_f64().unwrap_or(0.0);
+            let backup_total = library["totalListeningSeconds"].as_f64().unwrap_or(0.0);
+            data["totalListeningSeconds"] = json!(current_total.max(backup_total));
+
+            let history_empty = data["history"]
+                .as_array()
+                .map_or(true, Vec::is_empty);
+            if history_empty {
+                if let Some(incoming_history) = library["history"].as_array() {
+                    data["history"] = Value::Array(
+                        incoming_history.iter().take(30).cloned().collect(),
+                    );
+                }
+            }
+
+            let mut existing_feeds: HashSet<String> = data["podcastSubscriptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["feedUrl"].as_str().map(str::to_string))
+                .collect();
+            let subscriptions = array_mut(data, "podcastSubscriptions");
+            for show in podcasts {
+                if let Some(feed_url) = show["feedUrl"].as_str() {
+                    if existing_feeds.insert(feed_url.to_string()) {
+                        subscriptions.push(show);
+                    }
+                }
+            }
+
+            Ok(json!({
+                "favorites": data["favorites"].as_array().map_or(0, Vec::len),
+                "playlists": data["playlists"].as_array().map_or(0, Vec::len),
+                "podcasts": data["podcastSubscriptions"].as_array().map_or(0, Vec::len)
+            }))
+        })
+    }
+
+    pub fn export_m3u(&self, playlist_id: &Value) -> Result<String, String> {
+        let playlist_id = playlist_id
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "Playlist id must be a non-empty string".to_string())?;
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| "Library data lock was poisoned".to_string())?;
+        let playlist = data["playlists"]
+            .as_array()
+            .and_then(|playlists| playlists.iter().find(|playlist| playlist["id"] == playlist_id))
+            .ok_or_else(|| "Playlist not found".to_string())?;
+        let name = playlist["name"].as_str().unwrap_or("Playlist");
+        let mut lines = vec!["#EXTM3U".to_string(), format!("#PLAYLIST:{name}")];
+        for track in playlist["tracks"].as_array().into_iter().flatten() {
+            let artist = track["artist"].as_str().unwrap_or("Unknown Artist");
+            let title = track["title"].as_str().unwrap_or("Unknown Track");
+            let duration = track["duration"].as_f64().unwrap_or(-1.0);
+            let duration = if duration > 0.0 {
+                duration.round() as i64
+            } else {
+                -1
+            };
+            lines.push(format!("#EXTINF:{duration},{artist} - {title}"));
+            let source = track["source"].as_str().unwrap_or("local");
+            let location = match source {
+                "local" => track["path"]
+                    .as_str()
+                    .map(str::to_string),
+                "youtube" => track["id"]
+                    .as_str()
+                    .map(|id| format!("https://www.youtube.com/watch?v={id}")),
+                "spotify" => track["id"]
+                    .as_str()
+                    .map(|id| format!("https://open.spotify.com/track/{id}")),
+                _ => track["streamUrl"]
+                    .as_str()
+                    .or_else(|| track["stream_url"].as_str())
+                    .or_else(|| track["path"].as_str())
+                    .map(str::to_string),
+            };
+            if let Some(location) = location {
+                lines.push(location);
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn import_m3u(&self, path: &Path) -> Result<Value, String> {
+        let metadata = fs::metadata(path)
+            .map_err(|error| format!("Could not open M3U playlist: {error}"))?;
+        if metadata.len() > 4 * 1024 * 1024 {
+            return Err("M3U playlist is too large to import.".to_string());
+        }
+        let content = fs::read_to_string(path)
+            .map_err(|error| format!("Could not read M3U playlist: {error}"))?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Imported Playlist");
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let (name, tracks) = parse_m3u(&content, base_dir, fallback_name);
+        let imported_count = tracks.len();
+        let playlist = json!({
+            "id": format!("pl-{}", Uuid::new_v4()),
+            "name": name,
+            "tracks": tracks,
+            "createdAt": now_millis()
+        });
+        let playlists = self.update(|data| {
+            let playlists = array_mut(data, "playlists");
+            playlists.insert(0, playlist.clone());
+            Ok(Value::Array(playlists.clone()))
+        })?;
+        Ok(json!({
+            "ok": true,
+            "playlistId": playlist["id"],
+            "name": playlist["name"],
+            "importedCount": imported_count,
+            "playlists": playlists
+        }))
     }
 
     pub fn toggle_favorite(&self, track: &Value) -> Result<Value, String> {
@@ -599,6 +866,133 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Track is missing a valid `{key}`"))
 }
 
+fn extract_youtube_id(line: &str) -> Option<String> {
+    let marker = if let Some(index) = line.find("youtu.be/") {
+        index + "youtu.be/".len()
+    } else if let Some(index) = line.find("v=") {
+        index + 2
+    } else {
+        return None;
+    };
+    let candidate = line.get(marker..marker + 11)?;
+    if candidate.len() == 11
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_m3u(content: &str, base_dir: &Path, fallback_name: &str) -> (String, Vec<Value>) {
+    let mut playlist_name = fallback_name.trim().to_string();
+    if playlist_name.is_empty() {
+        playlist_name = "Imported Playlist".to_string();
+    }
+    let mut pending_title = String::new();
+    let mut pending_artist = "Unknown Artist".to_string();
+    let mut pending_duration = 0i64;
+    let mut tracks = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("#PLAYLIST:") {
+            let name = name.trim();
+            if !name.is_empty() {
+                playlist_name = name.to_string();
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let (duration_part, label) = rest.split_once(',').unwrap_or((rest, ""));
+            pending_duration = duration_part
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+                .map(|duration| duration.round() as i64)
+                .unwrap_or(0);
+            let label = label.trim();
+            if let Some((artist, title)) = label.split_once(" - ") {
+                let artist = artist.trim();
+                pending_artist = if artist.is_empty() {
+                    "Unknown Artist".to_string()
+                } else {
+                    artist.to_string()
+                };
+                pending_title = title.trim().to_string();
+                if pending_title.is_empty() {
+                    pending_title = label.to_string();
+                }
+            } else {
+                pending_title = label.to_string();
+                pending_artist = "Unknown Artist".to_string();
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(video_id) = extract_youtube_id(line) {
+            tracks.push(json!({
+                "id": video_id,
+                "title": if pending_title.trim().is_empty() {
+                    format!("YouTube Track ({video_id})")
+                } else {
+                    pending_title.clone()
+                },
+                "artist": pending_artist,
+                "duration": pending_duration,
+                "thumbnail": format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+                "source": "youtube"
+            }));
+        } else if line.starts_with("https://") || line.starts_with("http://") {
+            tracks.push(json!({
+                "id": line,
+                "title": if pending_title.trim().is_empty() { line } else { pending_title.as_str() },
+                "artist": pending_artist,
+                "duration": pending_duration,
+                "source": "podcast",
+                "streamUrl": line
+            }));
+        } else {
+            let raw_path = Path::new(line);
+            let resolved = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                base_dir.join(raw_path)
+            };
+            let resolved_string = resolved.to_string_lossy().to_string();
+            let title = if pending_title.trim().is_empty() {
+                resolved
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or("Imported Track")
+                    .to_string()
+            } else {
+                pending_title.clone()
+            };
+            tracks.push(json!({
+                "id": resolved_string,
+                "title": title,
+                "artist": pending_artist,
+                "duration": pending_duration,
+                "source": "local",
+                "path": resolved_string
+            }));
+        }
+        pending_title.clear();
+        pending_artist = "Unknown Artist".to_string();
+        pending_duration = 0;
+    }
+    (playlist_name, tracks)
+}
+
 fn now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -787,6 +1181,138 @@ mod tests {
             reopened.get_installed_addons().unwrap()["extensions"],
             json!(["compact-sidebar"])
         );
+    }
+
+    #[test]
+    fn youtube_cookie_and_ai_key_stay_private_and_ai_settings_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library-data.json");
+        let store = Store::open(path.clone()).unwrap();
+        store
+            .save_youtube_cookie(Some("SAPISID=private-sid"))
+            .unwrap();
+        let configured = store
+            .save_ai_config(&json!({
+                "provider": "openrouter",
+                "apiKey": "private-ai-key",
+                "model": "google/gemini-2.0-flash-001",
+                "targetLanguage": "German"
+            }))
+            .unwrap();
+        assert_eq!(configured["configured"], true);
+        assert!(configured.get("apiKey").is_none());
+
+        let reopened = Store::open(path).unwrap();
+        assert_eq!(
+            reopened.get_youtube_cookie().unwrap().as_deref(),
+            Some("SAPISID=private-sid")
+        );
+        let ai = reopened.get_ai_config().unwrap();
+        assert_eq!(ai["apiKey"], "private-ai-key");
+        assert_eq!(ai["targetLanguage"], "German");
+        let state = reopened.get_state().unwrap();
+        assert!(state["preferences"].get("youtubeCookie").is_none());
+        assert!(state["preferences"].get("aiApiKey").is_none());
+
+        reopened.save_youtube_cookie(None).unwrap();
+        assert!(reopened.get_youtube_cookie().unwrap().is_none());
+    }
+
+    #[test]
+    fn backup_export_redacts_secrets_and_import_merges_without_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = Store::open(directory.path().join("first.json")).unwrap();
+        first
+            .toggle_favorite(&json!({"id": "fav-1", "title": "One"}))
+            .unwrap();
+        first.create_playlist(&json!("Road trip")).unwrap();
+        first
+            .save_preferences(&json!({"aiApiKey": "should-not-leak"}))
+            .unwrap();
+        first
+            .update_podcast_subscription(
+                &json!({"id": "show-1", "title": "Show", "feedUrl": "https://example.test/rss"}),
+                true,
+            )
+            .unwrap();
+        let backup = first.export_backup().unwrap();
+        assert!(backup["library"]["preferences"].get("aiApiKey").is_none());
+
+        let second = Store::open(directory.path().join("second.json")).unwrap();
+        second
+            .toggle_favorite(&json!({"id": "fav-2", "title": "Two"}))
+            .unwrap();
+        let summary = second.import_backup(&backup).unwrap();
+        assert_eq!(summary["favorites"], 2);
+        assert_eq!(summary["playlists"], 1);
+        assert_eq!(summary["podcasts"], 1);
+        let state = second.get_state().unwrap();
+        let ids: Vec<_> = state["favorites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|favorite| favorite["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"fav-1"));
+        assert!(ids.contains(&"fav-2"));
+    }
+
+    #[test]
+    fn m3u_round_trip_exports_and_imports_local_and_online_tracks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("library-data.json")).unwrap();
+        let playlist = store.create_playlist(&json!("Mixed")).unwrap();
+        let playlist_id = playlist[0]["id"].clone();
+        store
+            .add_track_to_playlist(
+                &playlist_id,
+                &json!({
+                    "id": "local-1",
+                    "title": "Local Song",
+                    "artist": "Local Artist",
+                    "duration": 180,
+                    "source": "local",
+                    "path": "C:\\Music\\local.mp3"
+                }),
+            )
+            .unwrap();
+        store
+            .add_track_to_playlist(
+                &playlist_id,
+                &json!({
+                    "id": "abcdefghijk",
+                    "title": "Online Song",
+                    "artist": "Online Artist",
+                    "duration": 200,
+                    "source": "youtube"
+                }),
+            )
+            .unwrap();
+        let exported = store.export_m3u(&playlist_id).unwrap();
+        assert!(exported.contains("#PLAYLIST:Mixed"));
+        assert!(exported.contains("https://www.youtube.com/watch?v=abcdefghijk"));
+
+        let m3u_path = directory.path().join("list.m3u8");
+        std::fs::write(
+            &m3u_path,
+            "#EXTM3U\n#EXTINF:123,Artist - Title\nhttps://www.youtube.com/watch?v=abcdefghijk\n#EXTINF:45,Local - File\nsongs/song.mp3\n",
+        )
+        .unwrap();
+        let imported = store.import_m3u(&m3u_path).unwrap();
+        assert_eq!(imported["importedCount"], 2);
+        let playlists = imported["playlists"].as_array().unwrap();
+        assert_eq!(playlists[0]["name"], "list");
+        assert_eq!(playlists[0]["tracks"][0]["id"], "abcdefghijk");
+        assert_eq!(playlists[0]["tracks"][0]["source"], "youtube");
+        assert_eq!(playlists[0]["tracks"][1]["source"], "local");
+        assert!(playlists[0]["tracks"][1]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("songs\\song.mp3")
+            || playlists[0]["tracks"][1]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("songs/song.mp3"));
     }
 
     #[test]

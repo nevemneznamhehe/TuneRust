@@ -764,10 +764,10 @@ enum Message {
     PlaybackTick,
 
     // Spotify
-    SpotifyOAuthLogin,
+    SpotifySpDcChanged(String),
+    SpotifySpKeyChanged(String),
+    SpotifyConnect,
     SpotifyAuthResult(Result<Value, String>),
-    SpotifyManualChanged(String),
-    SpotifyManualConnect,
     SpotifyDisconnect,
 
     // YouTube Music account
@@ -977,10 +977,10 @@ struct App {
     collection_loading: bool,
 
     // Spotify
-    spotify_configured: bool,
     spotify_connected: bool,
     spotify_user_label: Option<String>,
-    spotify_manual_input: String,
+    spotify_sp_dc_input: String,
+    spotify_sp_key_input: String,
     spotify_busy: bool,
 
     // YouTube Music account
@@ -1240,10 +1240,10 @@ impl App {
             collection_tracks: Vec::new(),
             collection_loading: false,
 
-            spotify_configured: false,
             spotify_connected: false,
             spotify_user_label: None,
-            spotify_manual_input: String::new(),
+            spotify_sp_dc_input: String::new(),
+            spotify_sp_key_input: String::new(),
             spotify_busy: false,
 
             youtube_connected: false,
@@ -1347,8 +1347,6 @@ impl App {
                     Ok(spotify_state) => {
                         let spotify_state = Arc::new(spotify_state);
                         if let Ok(status) = spotify_state.status() {
-                            app.spotify_configured =
-                                status["configured"].as_bool().unwrap_or(false);
                             app.spotify_connected =
                                 status["connected"].as_bool().unwrap_or(false);
                             app.spotify_user_label = status
@@ -2451,39 +2449,25 @@ impl App {
                     }
                 }
             }
-            Message::SpotifyOAuthLogin => {
+            Message::SpotifySpDcChanged(input) => self.spotify_sp_dc_input = input,
+            Message::SpotifySpKeyChanged(input) => self.spotify_sp_key_input = input,
+            Message::SpotifyConnect => {
                 if self.spotify_busy {
                     return Task::none();
                 }
                 let Some(store) = self.store.clone() else {
                     return Task::none();
                 };
-                let state = Arc::clone(&self.spotify_state);
-                self.spotify_busy = true;
-                return Task::perform(
-                    async move { spotify::login_oauth(&state, &store).await },
-                    Message::SpotifyAuthResult,
-                );
-            }
-            Message::SpotifyManualChanged(input) => self.spotify_manual_input = input,
-            Message::SpotifyManualConnect => {
-                if self.spotify_busy {
-                    return Task::none();
-                }
-                let Some(store) = self.store.clone() else {
-                    return Task::none();
-                };
-                let input = self.spotify_manual_input.trim().to_string();
-                if input.is_empty() {
-                    self.set_toast("Enter a Spotify sp_dc cookie or Bearer access token.", true);
+                let sp_dc = self.spotify_sp_dc_input.trim().to_string();
+                let sp_key = self.spotify_sp_key_input.trim().to_string();
+                if sp_dc.is_empty() {
+                    self.set_toast("Enter your Spotify sp_dc cookie.", true);
                     return Task::none();
                 }
                 let state = Arc::clone(&self.spotify_state);
                 self.spotify_busy = true;
                 return Task::perform(
-                    async move {
-                        spotify::connect_manual(&state, &store, &Value::String(input)).await
-                    },
+                    async move { spotify::connect(&state, &store, &sp_dc, &sp_key).await },
                     Message::SpotifyAuthResult,
                 );
             }
@@ -2499,7 +2483,8 @@ impl App {
                         {
                             self.spotify_user_label = Some(label.to_string());
                         }
-                        self.spotify_manual_input.clear();
+                        self.spotify_sp_dc_input.clear();
+                        self.spotify_sp_key_input.clear();
                         let label = self
                             .spotify_user_label
                             .clone()
@@ -2524,7 +2509,8 @@ impl App {
                     } else {
                         self.spotify_connected = false;
                         self.spotify_user_label = None;
-                        self.spotify_manual_input.clear();
+                        self.spotify_sp_dc_input.clear();
+                        self.spotify_sp_key_input.clear();
                         self.set_toast("Disconnected from Spotify.", false);
                     }
                 }
@@ -3618,7 +3604,7 @@ impl App {
             column![
                 text("SPOTIFY BRIDGE").size(10).color(p.primary),
                 text(status_label).size(18).color(p.on_surface),
-                text("Connect with Spotify OAuth or a Web Player session. TuneRust resolves selected Spotify tracks through YouTube Music and does not stream audio from Spotify.")
+                text("Connect with Spotify Web Player cookies. TuneRust resolves selected Spotify tracks through YouTube Music and does not stream audio from Spotify.")
                     .size(13)
                     .color(p.on_surface_variant),
             ]
@@ -3654,77 +3640,46 @@ impl App {
             .style(move |_| card_style(p, 14.0));
             content = content.push(account_card);
         } else {
-            let oauth_card = container(
+            let connect_card = container(
                 column![
-                    text("Connect with Spotify OAuth").size(15).color(p.on_surface),
-                    text(if self.spotify_configured {
-                        "Opens Spotify in your browser using secure OAuth PKCE sign-in and returns automatically."
-                    } else {
-                        "Set SPOTIFY_CLIENT_ID at build or runtime time to enable browser OAuth sign-in."
-                    })
-                    .size(12)
-                    .color(p.on_surface_variant),
-                    button(
-                        text(if self.spotify_busy {
-                            "Waiting for Spotify sign-in..."
-                        } else {
-                            "Connect with Spotify"
-                        })
-                        .size(13),
-                    )
-                    .padding([10, 18])
-                    .style(primary_button_style(p, 10.0))
-                    .on_press_maybe(if !self.spotify_busy {
-                        Some(Message::SpotifyOAuthLogin)
-                    } else {
-                        None
-                    }),
-                ]
-                .spacing(12),
-            )
-            .width(Length::Fill)
-            .padding(18)
-            .style(move |_| card_style(p, 14.0));
-
-            let manual_card = container(
-                column![
-                    text("Connect with Spotify Web Player").size(15).color(p.on_surface),
-                    text("Open Spotify Web Player and sign in, then paste your sp_dc cookie from browser Developer Tools (Application -> Cookies -> open.spotify.com) or a Bearer access token.")
+                    text("Connect Spotify Web Player").size(15).color(p.on_surface),
+                    text("Open Spotify Web Player and sign in. In browser Developer Tools, open Application -> Cookies -> open.spotify.com and copy the sp_dc value (and optionally sp_key). TuneRust exchanges these cookies for a web-player token using the same flow as ArchiveTune's spotifycore.")
                         .size(12)
                         .color(p.on_surface_variant),
-                    text_input(
-                        "sp_dc cookie or Bearer access token",
-                        &self.spotify_manual_input,
-                    )
-                    .secure(true)
-                    .padding([9, 12])
-                    .style(input_style(p))
-                    .on_input(Message::SpotifyManualChanged)
-                    .on_submit(Message::SpotifyManualConnect),
+                    text_input("sp_dc cookie (required)", &self.spotify_sp_dc_input)
+                        .secure(true)
+                        .padding([9, 12])
+                        .style(input_style(p))
+                        .on_input(Message::SpotifySpDcChanged)
+                        .on_submit(Message::SpotifyConnect),
+                    text_input("sp_key cookie (optional)", &self.spotify_sp_key_input)
+                        .secure(true)
+                        .padding([9, 12])
+                        .style(input_style(p))
+                        .on_input(Message::SpotifySpKeyChanged)
+                        .on_submit(Message::SpotifyConnect),
                     row![
                         button(
                             text(if self.spotify_busy {
                                 "Connecting..."
                             } else {
-                                "Connect Web Player"
+                                "Connect Spotify"
                             })
                             .size(12),
                         )
                         .padding([8, 16])
                         .style(primary_button_style(p, 10.0))
                         .on_press_maybe(if !self.spotify_busy
-                            && !self.spotify_manual_input.trim().is_empty()
+                            && !self.spotify_sp_dc_input.trim().is_empty()
                         {
-                            Some(Message::SpotifyManualConnect)
+                            Some(Message::SpotifyConnect)
                         } else {
                             None
                         }),
                         button(text("Open Spotify Web Player").size(12))
                             .padding([8, 16])
                             .style(secondary_button_style(p, true))
-                            .on_press(Message::OpenUrl(
-                                "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F".to_string(),
-                            )),
+                            .on_press(Message::OpenUrl(spotify::LOGIN_URL.to_string())),
                     ]
                     .spacing(10),
                 ]
@@ -3734,7 +3689,7 @@ impl App {
             .padding(18)
             .style(move |_| card_style(p, 14.0));
 
-            content = content.push(oauth_card).push(manual_card);
+            content = content.push(connect_card);
         }
 
         content.into()

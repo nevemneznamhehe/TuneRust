@@ -1,46 +1,37 @@
+// Spotify authentication, token refresh, TOTP generation, and persisted-query
+// hashes are adapted from ArchiveTune's spotifycore (GPL-3.0):
+// https://github.com/rukamori/ArchiveTune/tree/main/spotifycore
 use crate::{storage::Store, ytmusic};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::{header::CONTENT_TYPE, Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
 use std::{
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-    thread,
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
-use uuid::Uuid;
 
 const API_BASE: &str = "https://api.spotify.com/v1";
 const GRAPHQL_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
-const GRAPHQL_LIBRARY_HASH: &str =
-    "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3";
-const GRAPHQL_PLAYLIST_HASH: &str =
-    "346811f856fb0b7e4f6c59f8ebea78dd081c6e2fb01b77c954b26259d5fc6763";
-const GRAPHQL_LIKED_HASH: &str = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240";
-const WEB_TOKEN_URL: &str =
-    "https://open.spotify.com/get_access_token?reason=transport&productType=web_player";
-const REDIRECT_URI: &str = "http://127.0.0.1:43857/callback";
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
-const WEB_PLAYER_INTERACTION_TIMEOUT: Duration = Duration::from_secs(300);
+const TOKEN_URL: &str = "https://open.spotify.com/api/token";
+const SERVER_TIME_URL: &str = "https://open.spotify.com/api/server-time";
+const NUANCE_URL: &str =
+    "https://gist.githubusercontent.com/sonic-liberation/22ed9c6ba463899e933427f7de1f0eef/raw/nuances.json";
+const NUANCE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+pub const LOGIN_URL: &str =
+    "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 const MAX_GRAPHQL_RETRIES: usize = 3;
 const MAX_GRAPHQL_RETRY_WAIT: u64 = 15;
-const SCOPES: &str =
-    "user-read-private user-read-email user-library-read playlist-read-private playlist-read-collaborative";
+const TOKEN_EXPIRY_GRACE_MS: u64 = 60_000;
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SpotifySession {
     access_token: Option<String>,
-    refresh_token: Option<String>,
     sp_dc: Option<String>,
+    sp_key: Option<String>,
     expires_at: Option<u64>,
     user: Option<SpotifyUser>,
 }
@@ -56,6 +47,7 @@ struct SpotifyUser {
 
 pub struct SpotifyState {
     session: Mutex<SpotifySession>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl SpotifyState {
@@ -64,6 +56,7 @@ impl SpotifyState {
             .map_err(|error| format!("Could not load saved Spotify session: {error}"))?;
         Ok(Self {
             session: Mutex::new(session),
+            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -84,142 +77,46 @@ impl SpotifyState {
 
     pub fn status(&self) -> Result<Value, String> {
         let session = self.snapshot()?;
-        let connected = session.refresh_token.is_some()
-            || session.sp_dc.is_some()
-            || session
+        let has_cookie = session
+            .sp_dc
+            .as_deref()
+            .map(|cookie| !cookie.trim().is_empty())
+            .unwrap_or(false);
+        let has_live_token = session
+            .access_token
+            .as_deref()
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
+            && session
                 .expires_at
                 .map(|expires_at| expires_at > now_millis())
                 .unwrap_or(false);
         Ok(json!({
-            "connected": connected,
-            "configured": client_id().is_ok(),
+            "connected": has_cookie || has_live_token,
             "user": session.user
         }))
     }
 }
 
-#[cfg(test)]
-fn parse_web_player_callback(
-    url: &Url,
-    expected_state: &str,
-    expected_path: &str,
-    callback_port: u16,
-) -> Option<Result<Value, String>> {
-    if url.scheme() != "http"
-        || url.host_str() != Some("127.0.0.1")
-        || url.port() != Some(callback_port)
-        || url.path() != expected_path
-    {
-        return None;
-    }
-
-    let mut received_state = None;
-    let mut received_result = None;
-    if let Some(fragment) = url.fragment() {
-        for (key, value) in url::form_urlencoded::parse(fragment.as_bytes()) {
-            match key.as_ref() {
-                "state" => received_state = Some(value.into_owned()),
-                "result" => received_result = Some(value.into_owned()),
-                _ => {}
-            }
-        }
-    }
-    if received_state.as_deref() != Some(expected_state) {
-        return Some(Err("Spotify sign-in state did not match.".to_string()));
-    }
-
-    Some(
-        received_result
-            .ok_or_else(|| "Spotify sign-in returned no result.".to_string())
-            .and_then(|result| {
-                serde_json::from_str::<Value>(&result)
-                    .map_err(|error| format!("Spotify sign-in returned invalid data: {error}"))
-            })
-            .and_then(|result| {
-                if let Some(error) = result.get("error").and_then(Value::as_str) {
-                    Err(error.to_string())
-                } else {
-                    Ok(result)
-                }
-            }),
-    )
-}
-
-pub async fn login_oauth(
+pub async fn connect(
     state: &SpotifyState,
     store: &Store,
+    raw_sp_dc: &str,
+    raw_sp_key: &str,
 ) -> Result<Value, String> {
-    let client_id = client_id()?;
-    let listener = TcpListener::bind("127.0.0.1:43857")
-        .map_err(|error| format!("Could not start Spotify's local sign-in callback: {error}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("Could not prepare Spotify's sign-in callback: {error}"))?;
-
-    let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let expected_state = Uuid::new_v4().to_string();
-    let auth_url = authorization_url(&client_id, &expected_state, &challenge)?;
-    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-    let callback_cancelled = cancelled.clone();
-    let callback_state = expected_state.clone();
-    let callback = tokio::task::spawn_blocking(move || {
-        receive_callback(listener, &callback_state, &callback_cancelled)
-    });
-
-    if let Err(error) = crate::open_url(auth_url.as_str()) {
-        cancelled.store(true, Ordering::Relaxed);
-        return Err(format!(
-            "Could not open Spotify sign-in in your browser: {error}"
-        ));
-    }
-
-    let code = callback
-        .await
-        .map_err(|error| format!("Spotify sign-in callback failed: {error}"))??;
-    let token = exchange_code(&client_id, &code, &verifier).await?;
-    let user = spotify_user(&token.access_token).await?;
+    let (sp_dc, sp_key) = normalize_cookie_inputs(raw_sp_dc, raw_sp_key)?;
+    let token = fetch_internal_token(&sp_dc, &sp_key).await?;
+    let user = spotify_user(&token.access_token).await.ok();
     let session = SpotifySession {
         access_token: Some(token.access_token),
-        refresh_token: token.refresh_token,
-        sp_dc: None,
-        expires_at: Some(now_millis().saturating_add(token.expires_in.saturating_mul(1000))),
-        user: Some(user.clone()),
-    };
-    save_session(state, store, session)?;
-    Ok(json!({"ok": true, "user": user}))
-}
-
-pub async fn connect_manual(
-    state: &SpotifyState,
-    store: &Store,
-    raw_input: &Value,
-) -> Result<Value, String> {
-    let input = raw_input
-        .as_str()
-        .map(str::trim)
-        .filter(|input| !input.is_empty())
-        .ok_or_else(|| "Enter a Spotify access token or sp_dc cookie.".to_string())?;
-    let bearer = input.strip_prefix("Bearer ").unwrap_or(input);
-    let (access_token, refresh_cookie, expires_at) =
-        if bearer.starts_with("BQ") && !input.starts_with("sp_dc=") {
-            (bearer.to_string(), None, Some(now_millis() + 3_600_000))
+        sp_dc: Some(sp_dc),
+        sp_key: if sp_key.is_empty() {
+            None
         } else {
-            let cookie = input.strip_prefix("sp_dc=").unwrap_or(input).trim();
-            let token = web_player_token(cookie).await?;
-            (
-                token.access_token,
-                Some(cookie.to_string()),
-                Some(token.expires_at),
-            )
-        };
-    let user = spotify_user(&access_token).await?;
-    let session = SpotifySession {
-        access_token: Some(access_token),
-        refresh_token: None,
-        sp_dc: refresh_cookie,
-        expires_at,
-        user: Some(user.clone()),
+            Some(sp_key)
+        },
+        expires_at: Some(token.expires_at),
+        user: user.clone(),
     };
     save_session(state, store, session)?;
     Ok(json!({"ok": true, "user": user}))
@@ -246,14 +143,7 @@ pub async fn liked_songs(
             break;
         }
         let variables = json!({"offset": offset, "limit": limit});
-        let page = spotify_graphql(
-            state,
-            store,
-            "fetchLibraryTracks",
-            GRAPHQL_LIKED_HASH,
-            variables,
-        )
-        .await?;
+        let page = spotify_graphql(state, store, "fetchLibraryTracks", variables).await?;
         let (page_tracks, count, total) = parse_gql_liked_tracks(&page)?;
         tracks.extend(page_tracks);
         offset = offset.saturating_add(count as u64);
@@ -288,8 +178,7 @@ pub async fn playlists(
             "folderUri": null,
             "includeFoldersWhenFlattening": false
         });
-        let page =
-            spotify_graphql(state, store, "libraryV3", GRAPHQL_LIBRARY_HASH, variables).await?;
+        let page = spotify_graphql(state, store, "libraryV3", variables).await?;
         let (mut page_playlists, count, total) = parse_gql_playlists(&page)?;
         for playlist in &mut page_playlists {
             if playlist.get("trackCount").and_then(Value::as_u64).is_none() {
@@ -358,14 +247,7 @@ async fn gql_playlist_page(
         "limit": limit,
         "enableWatchFeedEntrypoint": false
     });
-    spotify_graphql(
-        state,
-        store,
-        "fetchPlaylist",
-        GRAPHQL_PLAYLIST_HASH,
-        variables,
-    )
-    .await
+    spotify_graphql(state, store, "fetchPlaylist", variables).await
 }
 
 pub async fn resolve_track(track: &Value, resource_dir: &std::path::Path) -> Result<Value, String> {
@@ -604,84 +486,133 @@ fn normalize_gql_track(track: &Value, uri_override: Option<&str>) -> Option<Valu
     }))
 }
 
-async fn spotify_graphql(
-    state: &SpotifyState,
-    store: &Store,
+enum GraphqlError {
+    Unauthorized,
+    PersistedQueryNotFound,
+    Other(String),
+}
+
+fn gql_hash(operation_name: &str) -> Result<(&'static str, Option<&'static str>), String> {
+    let entry = match operation_name {
+        "profileAttributes" => (
+            "53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced",
+            None,
+        ),
+        "libraryV3" => (
+            "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3",
+            None,
+        ),
+        "fetchPlaylist" => (
+            "346811f856fb0b7e4f6c59f8ebea78dd081c6e2fb01b77c954b26259d5fc6763",
+            None,
+        ),
+        "fetchLibraryTracks" => (
+            "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+            None,
+        ),
+        "searchDesktop" => (
+            "4801118d4a100f756e833d33984436a3899cff359c532f8fd3aaf174b60b3b49",
+            None,
+        ),
+        "queryArtistOverview" => (
+            "5b9e64f43843fa3a9b6a98543600299b0a2cbbbccfdcdcef2402eb9c1017ca4c",
+            None,
+        ),
+        "getAlbum" => (
+            "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10",
+            None,
+        ),
+        "queryWhatsNewFeed" => (
+            "3b53dede3c6054e8b7c962dd280eb6761c5d1c82b06b039f4110d76a62b4966b",
+            None,
+        ),
+        "addToPlaylist" | "removeFromPlaylist" | "moveItemsInPlaylist" => (
+            "47b2a1234b17748d332dd0431534f22450e9ecbb3d5ddcdacbd83368636a0990",
+            None,
+        ),
+        "editPlaylistAttributes" => (
+            "35a1a9ce3a2f4f8c32ee0e24c63c2069c6613c0a0b7e56d0e40dabe69a0b4f80",
+            None,
+        ),
+        "addToLibrary" | "removeFromLibrary" => (
+            "7c5a69420e2bfae3da5cc4e14cbc8bb3f6090f80afc00ffc179177f19be3f33d",
+            None,
+        ),
+        "home" => (
+            "23e37f2e58d82d567f27080101d36609009d8c3676457b1086cb0acc55b72a5d",
+            None,
+        ),
+        _ => {
+            return Err(format!(
+                "No Spotify GraphQL hash is registered for {operation_name}."
+            ))
+        }
+    };
+    Ok(entry)
+}
+
+fn gql_hash_candidates(operation_name: &str) -> Result<Vec<&'static str>, String> {
+    let (primary, previous) = gql_hash(operation_name)?;
+    let mut candidates = vec![primary];
+    if let Some(previous) = previous {
+        if previous != primary {
+            candidates.push(previous);
+        }
+    }
+    Ok(candidates)
+}
+
+async fn execute_gql_with_retries(
+    client: &Client,
+    token: &str,
     operation_name: &str,
     query_hash: &str,
-    variables: Value,
-) -> Result<Value, String> {
-    let url = spotify_graphql_url()?;
-    let token = valid_access_token(state, store).await?;
+    variables: &Value,
+) -> Result<Value, GraphqlError> {
+    let url = spotify_graphql_url().map_err(GraphqlError::Other)?;
     let operation = format!("Spotify {operation_name} GraphQL request");
-    let body = graphql_request_body(operation_name, query_hash, variables);
-    let client = http_client()?;
-
+    let body = graphql_request_body(operation_name, query_hash, variables.clone());
     for attempt in 0..MAX_GRAPHQL_RETRIES {
         let response = client
             .post(url.clone())
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header("Accept", "application/json")
             .header("User-Agent", WEB_USER_AGENT)
             .header("App-Platform", "WebPlayer")
             .header("Origin", "https://open.spotify.com")
             .header("Referer", "https://open.spotify.com/")
-            .json(&body)
+            .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+            .body(body.to_string())
             .send()
             .await
-            .map_err(|error| format!("Could not contact Spotify for {operation}: {error}"))?;
+            .map_err(|error| {
+                GraphqlError::Other(format!("Could not contact {operation}: {error}"))
+            })?;
 
-        if response.status() == StatusCode::PRECONDITION_FAILED {
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "{operation} failed (HTTP 412): Spotify rejected the persisted query; its query hash may have changed. {}",
-                body.trim().chars().take(180).collect::<String>()
-            ));
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(GraphqlError::Unauthorized);
         }
-
-        if response.status() == StatusCode::UNAUTHORIZED {
-            // Spotify token expired mid-request. Refresh once and retry the call.
-            let fresh_token = match valid_access_token(state, store).await {
-                Ok(token) => token,
-                Err(error) => return Err(format!("{operation}: {error}")),
-            };
-            let response = client
-                .post(url.clone())
-                .bearer_auth(&fresh_token)
-                .header("Accept", "application/json")
-                .header("User-Agent", WEB_USER_AGENT)
-                .header("App-Platform", "WebPlayer")
-                .header("Origin", "https://open.spotify.com")
-                .header("Referer", "https://open.spotify.com/")
-                .json(&body)
-                .send()
-                .await
-                .map_err(|error| format!("Could not contact Spotify for {operation}: {error}"))?;
-            if response.status() == StatusCode::UNAUTHORIZED {
-                return Err(format!(
-                    "{operation} failed (HTTP 401): Spotify access token expired. Reconnect your Spotify account."
-                ));
-            }
-            return parse_spotify_response(response, &operation).await;
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(GraphqlError::PersistedQueryNotFound);
         }
-
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after_header = response
                 .headers()
                 .get("Retry-After")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
             let retry_after = match retry_after_header {
-                Some(value) => match value.parse::<u64>() {
+                Some(value) => match value.trim().parse::<u64>() {
                     Ok(seconds) => Some(seconds),
                     Err(_) => {
                         let error = response_json(response, &operation)
                             .await
                             .err()
                             .unwrap_or_else(|| format!("{operation} was rate limited."));
-                        return Err(format!(
+                        return Err(GraphqlError::Other(format!(
                             "{error} Spotify supplied a non-numeric Retry-After value ({value}); not retrying automatically."
-                        ));
+                        )));
                     }
                 },
                 None => None,
@@ -692,339 +623,552 @@ async fn spotify_graphql(
                     .await
                     .err()
                     .unwrap_or_else(|| format!("{operation} was rate limited."));
-                return Err(match retry_after {
-                    Some(seconds) => format!("{error} Spotify requested a retry after {seconds}s."),
+                return Err(GraphqlError::Other(match retry_after {
+                    Some(seconds) => {
+                        format!("{error} Spotify requested a retry after {seconds}s.")
+                    }
                     None => error,
-                });
+                }));
             }
             drop(response);
-            tokio::task::spawn_blocking(move || {
-                thread::sleep(Duration::from_secs(wait_seconds))
-            })
-            .await
-            .map_err(|error| format!("Spotify retry wait failed: {error}"))?;
+            tokio::time::sleep(Duration::from_secs(wait_seconds)).await;
             continue;
         }
 
-        let payload = parse_spotify_response(response, &operation).await?;
+        let payload = response_json(response, &operation)
+            .await
+            .map_err(GraphqlError::Other)?;
+        if let Some(errors) = payload.get("errors").and_then(Value::as_array) {
+            if let Some(first) = errors.first() {
+                let message = first
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unknown GraphQL error");
+                if message
+                    .to_ascii_lowercase()
+                    .contains("persistedquerynotfound")
+                {
+                    return Err(GraphqlError::PersistedQueryNotFound);
+                }
+                return Err(GraphqlError::Other(format!(
+                    "{operation} failed: {message}"
+                )));
+            }
+        }
         return Ok(payload);
     }
 
-    Err(format!(
+    Err(GraphqlError::Other(format!(
         "{operation} was rate limited after bounded retries."
+    )))
+}
+
+async fn spotify_graphql(
+    state: &SpotifyState,
+    store: &Store,
+    operation_name: &str,
+    variables: Value,
+) -> Result<Value, String> {
+    let client = http_client()?;
+    let mut token = ensure_access_token(state, store, None).await?;
+    let mut refreshed_after_unauthorized = false;
+    let candidates = gql_hash_candidates(operation_name)?;
+    for query_hash in candidates {
+        loop {
+            match execute_gql_with_retries(
+                &client,
+                &token,
+                operation_name,
+                query_hash,
+                &variables,
+            )
+            .await
+            {
+                Ok(payload) => return Ok(payload),
+                Err(GraphqlError::Unauthorized) => {
+                    if refreshed_after_unauthorized {
+                        return Err(
+                            "Spotify access token is invalid or expired. Reconnect your Spotify account."
+                                .to_string(),
+                        );
+                    }
+                    refreshed_after_unauthorized = true;
+                    token = ensure_access_token(state, store, Some(&token)).await?;
+                }
+                Err(GraphqlError::PersistedQueryNotFound) => break,
+                Err(GraphqlError::Other(message)) => return Err(message),
+            }
+        }
+    }
+    Err(format!(
+        "Spotify {operation_name} failed: PersistedQueryNotFound; Spotify may have rotated its persisted-query hash."
     ))
 }
 
-async fn parse_spotify_response(response: Response, operation: &str) -> Result<Value, String> {
-    let payload = response_json(response, &operation).await?;
-    if let Some(message) = payload
-        .get("errors")
-        .and_then(Value::as_array)
-        .and_then(|errors| errors.first())
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-    {
-        Err(format!("{operation} failed: {message}"))
-    } else {
-        Ok(payload)
+async fn ensure_access_token(
+    state: &SpotifyState,
+    store: &Store,
+    rejected_access_token: Option<&str>,
+) -> Result<String, String> {
+    let _guard = state.refresh_lock.lock().await;
+    let mut session = state.snapshot()?;
+    let can_reuse_stored_token = match (&session.access_token, session.expires_at) {
+        (Some(token), Some(expires_at)) => {
+            !token.is_empty()
+                && expires_at
+                    > now_millis().saturating_add(TOKEN_EXPIRY_GRACE_MS)
+                && rejected_access_token
+                    .map(|rejected| rejected != token)
+                    .unwrap_or(true)
+        }
+        _ => false,
+    };
+    if can_reuse_stored_token {
+        return Ok(session.access_token.unwrap_or_default());
     }
+
+    let sp_dc = session
+        .sp_dc
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            "Spotify is not connected. Connect with your Web Player sp_dc cookie first.".to_string()
+        })?;
+    let sp_key = session.sp_key.clone().unwrap_or_default();
+    let token = fetch_internal_token(&sp_dc, &sp_key).await?;
+    session.access_token = Some(token.access_token.clone());
+    session.expires_at = Some(token.expires_at);
+    if let Ok(user) = spotify_user(&token.access_token).await {
+        session.user = Some(user);
+    }
+    persist_session(store, &session)?;
+    state.set_session(session)?;
+    Ok(token.access_token)
 }
 
-async fn valid_access_token(state: &SpotifyState, store: &Store) -> Result<String, String> {
-    let mut session = state.snapshot()?;
-    if let (Some(token), Some(expires_at)) = (&session.access_token, session.expires_at) {
-        if expires_at > now_millis().saturating_add(60_000) {
-            return Ok(token.clone());
+async fn spotify_profile_graphql(
+    client: &Client,
+    access_token: &str,
+) -> Result<SpotifyUser, String> {
+    let (hash, _) = gql_hash("profileAttributes")?;
+    let payload = execute_gql_with_retries(
+        client,
+        access_token,
+        "profileAttributes",
+        hash,
+        &json!({}),
+    )
+    .await
+    .map_err(|error| match error {
+        GraphqlError::Unauthorized => "Spotify access token expired or invalid.".to_string(),
+        GraphqlError::PersistedQueryNotFound => {
+            "Spotify profileAttributes query hash was rejected.".to_string()
         }
-    }
+        GraphqlError::Other(message) => message,
+    })?;
+    parse_profile_user(&payload).ok_or_else(|| {
+        "Spotify profileAttributes response did not include a profile.".to_string()
+    })
+}
 
-    if let Some(refresh_token) = session.refresh_token.clone() {
-        let (access_token, expires_in, refreshed_token) =
-            refresh_oauth_token(&refresh_token).await?;
-        session.access_token = Some(access_token.clone());
-        session.expires_at = Some(now_millis().saturating_add(expires_in.saturating_mul(1000)));
-        if let Some(refreshed_token) = refreshed_token {
-            session.refresh_token = Some(refreshed_token);
-        }
-        persist_session(store, &session)?;
-        state.set_session(session)?;
-        return Ok(access_token);
-    }
-
-    if let Some(cookie) = session.sp_dc.clone() {
-        let token = web_player_token(&cookie).await?;
-        session.access_token = Some(token.access_token.clone());
-        session.expires_at = Some(token.expires_at);
-        persist_session(store, &session)?;
-        state.set_session(session)?;
-        return Ok(token.access_token);
-    }
-
-    Err("Spotify access token expired. Reconnect your Spotify account.".to_string())
+fn parse_profile_user(payload: &Value) -> Option<SpotifyUser> {
+    let profile = payload.pointer("/data/me/profile")?;
+    let uri = profile.get("uri").and_then(Value::as_str).unwrap_or_default();
+    let id = uri
+        .rsplit(':')
+        .next()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let display_name = profile
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let avatar_url = profile
+        .pointer("/avatar/sources/0/url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(SpotifyUser {
+        id,
+        display_name,
+        avatar_url,
+        product: None,
+    })
 }
 
 async fn spotify_user(access_token: &str) -> Result<SpotifyUser, String> {
+    let client = http_client()?;
+    match spotify_profile_graphql(&client, access_token).await {
+        Ok(user) => Ok(user),
+        Err(_) => spotify_user_rest(&client, access_token).await,
+    }
+}
+
+async fn spotify_user_rest(client: &Client, access_token: &str) -> Result<SpotifyUser, String> {
     let url = spotify_api_url(&format!("{API_BASE}/me"))?;
-    let response = http_client()?
+    let response = client
         .get(url)
         .bearer_auth(access_token)
         .header("Accept", "application/json")
+        .header("User-Agent", WEB_USER_AGENT)
+        .header("App-Platform", "WebPlayer")
+        .header("Origin", "https://open.spotify.com")
+        .header("Referer", "https://open.spotify.com/")
         .send()
         .await
         .map_err(|error| format!("Could not verify Spotify account: {error}"))?;
     let payload = response_json(response, "Spotify account verification").await?;
-    let id = payload.get("id").and_then(Value::as_str).ok_or_else(|| {
-        "Spotify did not return an account id. Check that the token is valid.".to_string()
-    })?;
-    Ok(SpotifyUser {
-        id: id.to_string(),
-        display_name: payload
-            .get("display_name")
-            .and_then(Value::as_str)
-            .unwrap_or(id)
-            .to_string(),
-        avatar_url: payload
-            .get("images")
-            .and_then(Value::as_array)
-            .and_then(|images| images.first())
-            .and_then(|image| image.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        product: payload
-            .get("product")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+    parse_rest_user(&payload).ok_or_else(|| {
+        "Spotify did not return an account id. Check that the web-player session is valid."
+            .to_string()
     })
 }
 
-struct AccessToken {
-    access_token: String,
-    expires_in: u64,
-    refresh_token: Option<String>,
-}
-
-async fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<AccessToken, String> {
-    let response = http_client()?
-        .post("https://accounts.spotify.com/api/token")
-        .form(&[
-            ("client_id", client_id),
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", REDIRECT_URI),
-            ("code_verifier", verifier),
-        ])
-        .send()
-        .await
-        .map_err(|error| format!("Could not exchange Spotify authorization: {error}"))?;
-    let payload = response_json(response, "Spotify sign-in").await?;
-    let access_token = payload
-        .get("access_token")
+fn parse_rest_user(payload: &Value) -> Option<SpotifyUser> {
+    let id = payload
+        .get("id")
         .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| "Spotify did not return an access token.".to_string())?;
-    Ok(AccessToken {
-        access_token: access_token.to_string(),
-        expires_in: payload
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600),
-        refresh_token: payload
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let display_name = payload
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_string();
+    let avatar_url = payload
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|images| images.first())
+        .and_then(|image| image.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let product = payload
+        .get("product")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(SpotifyUser {
+        id,
+        display_name,
+        avatar_url,
+        product,
     })
 }
 
-async fn refresh_oauth_token(refresh_token: &str) -> Result<(String, u64, Option<String>), String> {
-    let client_id = client_id()?;
-    let response = http_client()?
-        .post("https://accounts.spotify.com/api/token")
-        .form(&[
-            ("client_id", client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ])
-        .send()
-        .await
-        .map_err(|error| format!("Could not refresh Spotify sign-in: {error}"))?;
-    let payload = response_json(response, "Spotify token refresh").await?;
-    let access_token = payload
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| "Spotify did not return a refreshed access token.".to_string())?;
-    Ok((
-        access_token.to_string(),
-        payload
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600),
-        payload
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    ))
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Nuance {
+    s: String,
+    v: i64,
 }
 
-async fn web_player_token(cookie: &str) -> Result<WebPlayerToken, String> {
-    if cookie.is_empty()
-        || cookie.len() > 8192
-        || cookie
+#[derive(Clone)]
+struct CachedNuance {
+    value: Nuance,
+    fetched_at: Instant,
+}
+
+static NUANCE_CACHE: Mutex<Option<CachedNuance>> = Mutex::new(None);
+
+fn cached_nuance() -> Option<CachedNuance> {
+    NUANCE_CACHE.lock().ok().and_then(|cache| cache.clone())
+}
+
+fn fresh_cached_nuance() -> Option<Nuance> {
+    cached_nuance()
+        .filter(|cached| cached.fetched_at.elapsed() < NUANCE_CACHE_TTL)
+        .map(|cached| cached.value)
+}
+
+fn store_cached_nuance(value: Nuance) {
+    if let Ok(mut cache) = NUANCE_CACHE.lock() {
+        *cache = Some(CachedNuance {
+            value,
+            fetched_at: Instant::now(),
+        });
+    }
+}
+
+fn is_valid_base32_secret(secret: &str) -> bool {
+    !secret.trim().is_empty()
+        && secret.chars().all(|character| {
+            character == '='
+                || character.to_ascii_uppercase().is_ascii_uppercase()
+                || ('2'..='7').contains(&character)
+        })
+}
+
+fn parse_latest_nuance(payload: &Value) -> Result<Nuance, String> {
+    let items = payload
+        .as_array()
+        .ok_or_else(|| "Spotify TOTP configuration was not a JSON array.".to_string())?;
+    items
+        .iter()
+        .filter_map(|item| serde_json::from_value::<Nuance>(item.clone()).ok())
+        .filter(|nuance| nuance.v > 0 && is_valid_base32_secret(&nuance.s))
+        .max_by_key(|nuance| nuance.v)
+        .ok_or_else(|| "No valid Spotify TOTP configuration was returned.".to_string())
+}
+
+fn base32_decode(input: &str) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits_left: u32 = 0;
+    for character in input.to_ascii_uppercase().chars() {
+        let value = match character {
+            'A'..='Z' => character as u32 - 'A' as u32,
+            '2'..='7' => character as u32 - '2' as u32 + 26,
+            _ => continue,
+        };
+        buffer = (buffer << 5) | value;
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            output.push(((buffer >> bits_left) & 0xFF) as u8);
+        }
+    }
+    output
+}
+
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha1::digest(key);
+        key_block[..20].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Sha1::new();
+    for byte in key_block {
+        inner.update(&[byte ^ 0x36]);
+    }
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha1::new();
+    for byte in key_block {
+        outer.update(&[byte ^ 0x5c]);
+    }
+    outer.update(&inner_digest[..]);
+    let digest = outer.finalize();
+    let mut output = [0u8; 20];
+    output.copy_from_slice(&digest);
+    output
+}
+
+fn generate_totp(secret: &str, server_time_sec: u64) -> String {
+    let key = base32_decode(secret);
+    let time_step = server_time_sec / 30;
+    let counter = time_step.to_be_bytes();
+    let hash = hmac_sha1(&key, &counter);
+    let offset = (hash[19] & 0x0f) as usize;
+    let code = (((hash[offset] & 0x7f) as u32) << 24)
+        | ((hash[offset + 1] as u32) << 16)
+        | ((hash[offset + 2] as u32) << 8)
+        | (hash[offset + 3] as u32);
+    format!("{:06}", code % 1_000_000)
+}
+
+fn parse_server_time(payload: &Value) -> Result<u64, String> {
+    payload
+        .get("serverTime")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Spotify server time response was invalid.".to_string())
+}
+
+async fn auth_get(
+    client: &Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> Result<Response, String> {
+    let mut request = client
+        .get(url)
+        .header("User-Agent", WEB_USER_AGENT)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Accept-Language", "en");
+    if let Some(cookie) = cookie {
+        request = request.header("Cookie", cookie);
+    }
+    request
+        .send()
+        .await
+        .map_err(|error| format!("Spotify authentication request failed: {error}"))
+}
+
+async fn fetch_nuance() -> Result<Nuance, String> {
+    if let Some(nuance) = fresh_cached_nuance() {
+        return Ok(nuance);
+    }
+    let fallback = cached_nuance().map(|cached| cached.value);
+    let unavailable = || "Spotify authentication is temporarily unavailable. Please try again.".to_string();
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(_) => return fallback.ok_or_else(unavailable),
+    };
+    let fetched = async {
+        let response = auth_get(&client, NUANCE_URL, None).await?;
+        let payload = response_json(response, "Spotify TOTP configuration").await?;
+        parse_latest_nuance(&payload)
+    }
+    .await;
+    match fetched {
+        Ok(nuance) => {
+            store_cached_nuance(nuance.clone());
+            Ok(nuance)
+        }
+        Err(_) => fallback.ok_or_else(unavailable),
+    }
+}
+
+async fn fetch_server_time() -> Result<u64, String> {
+    let unavailable = || "Spotify authentication is temporarily unavailable. Please try again.".to_string();
+    let client = http_client().map_err(|_| unavailable())?;
+    let response = auth_get(&client, SERVER_TIME_URL, None)
+        .await
+        .map_err(|_| unavailable())?;
+    let payload = response_json(response, "Spotify server time")
+        .await
+        .map_err(|_| unavailable())?;
+    parse_server_time(&payload).map_err(|_| unavailable())
+}
+
+fn validate_cookie_value(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 8192
+        || value
             .chars()
             .any(|character| character.is_control() || character == ';')
     {
-        return Err("Spotify sp_dc cookie is invalid.".to_string());
+        return Err(format!("Spotify {label} cookie is invalid."));
     }
-    let response = http_client()?
-        .get(WEB_TOKEN_URL)
-        .header("User-Agent", WEB_USER_AGENT)
-        .header("Origin", "https://open.spotify.com")
-        .header("Referer", "https://open.spotify.com/")
-        .header("Cookie", format!("sp_dc={cookie}"))
-        .send()
-        .await
-        .map_err(|error| format!("Could not exchange the Spotify session cookie: {error}"))?;
-    let payload = response_json(response, "Spotify web session").await?;
-    if payload
+    Ok(())
+}
+
+fn cookie_pairs(input: &str) -> Vec<(String, String)> {
+    let trimmed = input.trim();
+    let header = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .unwrap_or(trimmed);
+    header
+        .split(';')
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || value.is_empty() {
+                None
+            } else {
+                Some((key.to_string(), value.to_string()))
+            }
+        })
+        .collect()
+}
+
+fn normalize_cookie_inputs(raw_sp_dc: &str, raw_sp_key: &str) -> Result<(String, String), String> {
+    let raw_dc = raw_sp_dc.trim();
+    let mut sp_dc = None;
+    let mut supplied_key = None;
+    let looks_like_cookie_header = raw_dc.starts_with("sp_dc=")
+        || raw_dc.to_ascii_lowercase().starts_with("cookie:")
+        || raw_dc.contains(';');
+    if looks_like_cookie_header {
+        for (key, value) in cookie_pairs(raw_dc) {
+            match key.as_str() {
+                "sp_dc" => sp_dc = Some(value),
+                "sp_key" => supplied_key = Some(value),
+                _ => {}
+            }
+        }
+    } else if !raw_dc.is_empty() {
+        sp_dc = Some(raw_dc.to_string());
+    }
+
+    let raw_key = raw_sp_key.trim();
+    let sp_key = if raw_key.is_empty() {
+        supplied_key
+    } else {
+        Some(
+            raw_key
+                .strip_prefix("sp_key=")
+                .unwrap_or(raw_key)
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        )
+        .filter(|value| !value.is_empty())
+    };
+
+    let sp_dc = sp_dc
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Enter your Spotify sp_dc cookie.".to_string())?;
+    validate_cookie_value(&sp_dc, "sp_dc")?;
+    let sp_key = sp_key.unwrap_or_default();
+    if !sp_key.is_empty() {
+        validate_cookie_value(&sp_key, "sp_key")?;
+    }
+    Ok((sp_dc, sp_key))
+}
+
+struct InternalToken {
+    access_token: String,
+    expires_at: u64,
+}
+
+fn parse_internal_token(payload: &Value) -> Result<InternalToken, String> {
+    let anonymous = payload
         .get("isAnonymous")
         .and_then(Value::as_bool)
-        .unwrap_or(true)
-    {
-        return Err("Spotify did not recognize the supplied sp_dc cookie.".to_string());
-    }
+        .unwrap_or(false);
     let access_token = payload
         .get("accessToken")
         .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| "Spotify did not return a web session token.".to_string())?;
+        .filter(|token| !token.is_empty());
+    let Some(access_token) = access_token.filter(|_| !anonymous) else {
+        return Err(
+            "Spotify returned an anonymous web-player token. The sp_dc cookie is invalid or expired."
+                .to_string(),
+        );
+    };
     let expires_at = payload
         .get("accessTokenExpirationTimestampMs")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| now_millis() + 3600_000);
-    Ok(WebPlayerToken {
+        .unwrap_or_else(|| now_millis().saturating_add(3_600_000));
+    Ok(InternalToken {
         access_token: access_token.to_string(),
         expires_at,
     })
 }
 
-struct WebPlayerToken {
-    access_token: String,
-    expires_at: u64,
-}
-
-fn authorization_url(client_id: &str, state: &str, challenge: &str) -> Result<Url, String> {
-    let mut url = Url::parse("https://accounts.spotify.com/authorize")
-        .map_err(|error| format!("Could not create Spotify authorization URL: {error}"))?;
-    url.query_pairs_mut()
-        .append_pair("client_id", client_id)
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", REDIRECT_URI)
-        .append_pair("scope", SCOPES)
-        .append_pair("state", state)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("code_challenge", challenge)
-        .append_pair("show_dialog", "true");
-    Ok(url)
-}
-
-fn receive_callback(
-    listener: TcpListener,
-    expected_state: &str,
-    cancelled: &AtomicBool,
-) -> Result<String, String> {
-    let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("Spotify sign-in was cancelled.".to_string());
-        }
-        if Instant::now() >= deadline {
-            return Err("Spotify sign-in timed out. Please try again.".to_string());
-        }
-        match listener.accept() {
-            Ok((mut stream, address)) => {
-                if !address.ip().is_loopback() {
-                    respond_to_callback(&mut stream, false);
-                    continue;
-                }
-                let request = read_request_line(&mut stream)?;
-                let callback_url = Url::parse(&format!("http://127.0.0.1{request}"))
-                    .map_err(|error| format!("Spotify returned an invalid callback: {error}"))?;
-                if callback_url.path() != "/callback" {
-                    respond_to_callback(&mut stream, false);
-                    continue;
-                }
-                let callback_state = callback_url
-                    .query_pairs()
-                    .find(|(key, _)| key == "state")
-                    .map(|(_, value)| value.to_string());
-                if callback_state.as_deref() != Some(expected_state) {
-                    respond_to_callback(&mut stream, false);
-                    return Err("Spotify sign-in state did not match.".to_string());
-                }
-                if let Some(error) = callback_url
-                    .query_pairs()
-                    .find(|(key, _)| key == "error")
-                    .map(|(_, value)| value.to_string())
-                {
-                    respond_to_callback(&mut stream, false);
-                    return Err(format!("Spotify sign-in was denied: {error}"));
-                }
-                let code = callback_url
-                    .query_pairs()
-                    .find(|(key, _)| key == "code")
-                    .map(|(_, value)| value.to_string())
-                    .filter(|code| !code.is_empty())
-                    .ok_or_else(|| "Spotify returned no authorization code.".to_string())?;
-                respond_to_callback(&mut stream, true);
-                return Ok(code);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Could not receive Spotify sign-in response: {error}"
-                ));
-            }
-        }
+async fn fetch_internal_token(sp_dc: &str, sp_key: &str) -> Result<InternalToken, String> {
+    validate_cookie_value(sp_dc, "sp_dc")?;
+    if !sp_key.is_empty() {
+        validate_cookie_value(sp_key, "sp_key")?;
     }
-}
-
-fn read_request_line(stream: &mut TcpStream) -> Result<String, String> {
-    let mut buffer = [0; 8192];
-    let length = stream
-        .read(&mut buffer)
-        .map_err(|error| format!("Could not read Spotify sign-in response: {error}"))?;
-    let request = String::from_utf8_lossy(&buffer[..length]);
-    request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .map(str::to_string)
-        .ok_or_else(|| "Spotify returned an empty sign-in response.".to_string())
-}
-
-fn respond_to_callback(stream: &mut TcpStream, success: bool) {
-    let (title, message) = if success {
-        (
-            "Spotify connected",
-            "You can close this browser tab and return to TuneRust.",
-        )
+    let nuance = fetch_nuance().await?;
+    let server_time = fetch_server_time().await?;
+    let totp = generate_totp(&nuance.s, server_time);
+    let mut url =
+        Url::parse(TOKEN_URL).map_err(|error| format!("Could not create Spotify token URL: {error}"))?;
+    url.query_pairs_mut()
+        .append_pair("reason", "transport")
+        .append_pair("productType", "web-player")
+        .append_pair("totp", &totp)
+        .append_pair("totpServer", &totp)
+        .append_pair("totpVer", &nuance.v.to_string());
+    let cookie_header = if sp_key.is_empty() {
+        format!("sp_dc={sp_dc}")
     } else {
-        (
-            "Spotify sign-in failed",
-            "Return to TuneRust and try connecting again.",
-        )
+        format!("sp_dc={sp_dc}; sp_key={sp_key}")
     };
-    let body = format!("<!doctype html><title>{title}</title><h1>{title}</h1><p>{message}</p>");
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = stream.write_all(response.as_bytes());
+    let client = http_client()?;
+    let response = auth_get(&client, url.as_str(), Some(&cookie_header)).await?;
+    let payload = response_json(response, "Spotify web-player token request").await?;
+    parse_internal_token(&payload)
 }
-
 async fn response_json(response: Response, operation: &str) -> Result<Value, String> {
     let status: StatusCode = response.status();
     let content_type = response
@@ -1105,21 +1249,6 @@ fn spotify_api_url(endpoint: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn client_id() -> Result<String, String> {
-    let id = std::env::var("SPOTIFY_CLIENT_ID").unwrap_or_else(|_| {
-        option_env!("SPOTIFY_CLIENT_ID")
-            .unwrap_or_default()
-            .to_string()
-    });
-    if id.trim().is_empty() {
-        return Err(
-            "Spotify Web Login is not configured. The app publisher must set SPOTIFY_CLIENT_ID; users can still connect with a valid access token or sp_dc cookie."
-                .to_string(),
-        );
-    }
-    Ok(id.trim().to_string())
-}
-
 fn http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
@@ -1140,8 +1269,9 @@ fn save_session(
 fn persist_session(store: &Store, session: &SpotifySession) -> Result<(), String> {
     store.save_preferences(&json!({
         "spotifyAccessToken": session.access_token,
-        "spotifyRefreshToken": session.refresh_token,
+        "spotifyRefreshToken": Value::Null,
         "spotifySpDc": session.sp_dc,
+        "spotifySpKey": session.sp_key,
         "spotifyTokenExpiresAt": session.expires_at,
         "spotifyUser": session.user
     }))?;
@@ -1167,14 +1297,14 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        graphql_request_body, normalize_gql_track, normalize_track, parse_gql_liked_tracks,
-        parse_gql_playlist_tracks, parse_gql_playlists, parse_response_body,
-        parse_web_player_callback, spotify_api_url, spotify_graphql_url, GRAPHQL_LIBRARY_HASH,
-        GRAPHQL_LIKED_HASH, GRAPHQL_PLAYLIST_HASH,
+        base32_decode, generate_totp, gql_hash, gql_hash_candidates, graphql_request_body,
+        is_valid_base32_secret, normalize_cookie_inputs, normalize_gql_track, normalize_track,
+        parse_gql_liked_tracks, parse_gql_playlist_tracks, parse_gql_playlists,
+        parse_internal_token, parse_latest_nuance, parse_profile_user, parse_response_body,
+        parse_rest_user, parse_server_time, spotify_api_url, spotify_graphql_url, SpotifyState,
     };
     use reqwest::StatusCode;
     use serde_json::{json, Value};
-    use url::Url;
 
     #[test]
     fn spotify_track_response_maps_to_the_player_track_shape() {
@@ -1195,21 +1325,28 @@ mod tests {
     #[test]
     fn graphql_request_uses_the_persisted_query_format_and_expected_host() {
         let variables = json!({"limit": 50, "offset": 0});
-        let body =
-            graphql_request_body("fetchLibraryTracks", GRAPHQL_LIKED_HASH, variables.clone());
+        let (hash, _) = gql_hash("fetchLibraryTracks").unwrap();
+        let body = graphql_request_body("fetchLibraryTracks", hash, variables.clone());
         assert_eq!(body["operationName"], "fetchLibraryTracks");
         assert_eq!(body["variables"], variables);
         assert_eq!(body["extensions"]["persistedQuery"]["version"], 1);
-        assert_eq!(
-            body["extensions"]["persistedQuery"]["sha256Hash"],
-            GRAPHQL_LIKED_HASH
-        );
+        assert_eq!(body["extensions"]["persistedQuery"]["sha256Hash"], hash);
         assert_eq!(
             spotify_graphql_url().unwrap().host_str(),
             Some("api-partner.spotify.com")
         );
-        assert_eq!(GRAPHQL_LIBRARY_HASH.len(), 64);
-        assert_eq!(GRAPHQL_PLAYLIST_HASH.len(), 64);
+        for operation in [
+            "profileAttributes",
+            "libraryV3",
+            "fetchPlaylist",
+            "fetchLibraryTracks",
+            "searchDesktop",
+            "home",
+        ] {
+            assert_eq!(gql_hash(operation).unwrap().0.len(), 64);
+            assert_eq!(gql_hash_candidates(operation).unwrap().len(), 1);
+        }
+        assert!(gql_hash("unknownOperation").is_err());
     }
 
     #[test]
@@ -1340,18 +1477,103 @@ mod tests {
     }
 
     #[test]
-    fn web_player_callback_requires_the_expected_origin_path_and_state() {
-        let valid = Url::parse(
-            "http://127.0.0.1:43858/callback#state=expected&result=%7B%22accessToken%22%3A%22token%22%7D",
-        )
-        .unwrap();
-        let result = parse_web_player_callback(&valid, "expected", "/callback", 43858)
-            .unwrap()
-            .unwrap();
-        assert_eq!(result["accessToken"], "token");
+    fn archive_tune_totp_matches_rfc6238_vectors() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(base32_decode(secret), b"12345678901234567890");
+        assert_eq!(generate_totp(secret, 59), "287082");
+        assert_eq!(generate_totp(secret, 1111111109), "081804");
+        assert_eq!(generate_totp(secret, 1234567890), "005924");
+        assert_eq!(generate_totp(secret, 20000000000), "353130");
+    }
 
-        let invalid_state = parse_web_player_callback(&valid, "other", "/callback", 43858).unwrap();
-        assert!(invalid_state.unwrap_err().contains("state did not match"));
-        assert!(parse_web_player_callback(&valid, "expected", "/wrong", 43858).is_none());
+    #[test]
+    fn nuance_selection_ignores_invalid_entries_and_picks_latest_version() {
+        let payload = json!([
+            {"s": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "v": 61},
+            {"s": "not-base32!", "v": 99},
+            {"s": "MZXW6YTBOI======", "v": 60}
+        ]);
+        let nuance = parse_latest_nuance(&payload).unwrap();
+        assert_eq!(nuance.v, 61);
+        assert!(is_valid_base32_secret(&nuance.s));
+        assert!(!is_valid_base32_secret("bad!"));
+        assert!(parse_latest_nuance(&json!([{"s": "bad!", "v": 1}])).is_err());
+    }
+
+    #[test]
+    fn cookie_inputs_accept_raw_values_and_cookie_headers() {
+        assert_eq!(
+            normalize_cookie_inputs("  sp-dc-value  ", "").unwrap(),
+            ("sp-dc-value".to_string(), String::new())
+        );
+        assert_eq!(
+            normalize_cookie_inputs("sp_dc=abc; sp_key=xyz", "").unwrap(),
+            ("abc".to_string(), "xyz".to_string())
+        );
+        assert_eq!(
+            normalize_cookie_inputs("abc", "sp_key=xyz; Path=/").unwrap(),
+            ("abc".to_string(), "xyz".to_string())
+        );
+        assert!(normalize_cookie_inputs("", "").is_err());
+        assert!(normalize_cookie_inputs("abc\nCookie: evil", "").is_err());
+    }
+
+    #[test]
+    fn internal_token_and_server_time_responses_are_validated() {
+        let token = parse_internal_token(&json!({
+            "accessToken": "token",
+            "accessTokenExpirationTimestampMs": 1234,
+            "isAnonymous": false
+        }))
+        .unwrap();
+        assert_eq!(token.access_token, "token");
+        assert_eq!(token.expires_at, 1234);
+        assert!(parse_internal_token(&json!({"accessToken": "", "isAnonymous": false})).is_err());
+        assert!(parse_internal_token(&json!({"accessToken": "token", "isAnonymous": true})).is_err());
+        assert_eq!(
+            parse_server_time(&json!({"serverTime": 1700000000})).unwrap(),
+            1700000000
+        );
+        assert!(parse_server_time(&json!({"serverTime": 0})).is_err());
+    }
+
+    #[test]
+    fn spotify_profile_parsers_handle_graphql_and_rest_fallbacks() {
+        let graphql_user = parse_profile_user(&json!({
+            "data": {"me": {"profile": {
+                "uri": "spotify:user:alice",
+                "name": "Alice",
+                "avatar": {"sources": [{"url": "https://img.test/alice.jpg"}]}
+            }}}
+        }))
+        .unwrap();
+        assert_eq!(graphql_user.id, "alice");
+        assert_eq!(graphql_user.display_name, "Alice");
+        assert_eq!(
+            graphql_user.avatar_url.as_deref(),
+            Some("https://img.test/alice.jpg")
+        );
+
+        let rest_user = parse_rest_user(&json!({
+            "id": "bob",
+            "display_name": "Bob",
+            "images": [{"url": "https://img.test/bob.jpg"}],
+            "product": "premium"
+        }))
+        .unwrap();
+        assert_eq!(rest_user.id, "bob");
+        assert_eq!(rest_user.display_name, "Bob");
+        assert_eq!(rest_user.avatar_url.as_deref(), Some("https://img.test/bob.jpg"));
+        assert_eq!(rest_user.product.as_deref(), Some("premium"));
+    }
+
+    #[test]
+    fn spotify_status_requires_cookie_or_live_token() {
+        let with_cookie = SpotifyState::new(json!({"spDc": "cookie"})).unwrap();
+        assert_eq!(with_cookie.status().unwrap()["connected"], true);
+        let empty = SpotifyState::new(json!({})).unwrap();
+        assert_eq!(empty.status().unwrap()["connected"], false);
+        let expired = SpotifyState::new(json!({"accessToken": "token", "expiresAt": 1})).unwrap();
+        assert_eq!(expired.status().unwrap()["connected"], false);
     }
 }

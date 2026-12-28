@@ -24,7 +24,7 @@ The native desktop app provides:
 * YouTube Music search, home/category feeds, collection drill-down, stream resolution, and optional account sign-in via a YouTube Music cookie header / `SAPISID`
 * Podcast search/RSS feeds with episode playback, Marketplace catalog, and local monthly/yearly listening recaps
 * ListenBrainz user-token connection and Libre.fm account connection, both with Now Playing updates and scrobbling (free services, no API key or secret required)
-* Spotify connection with native browser OAuth (PKCE) or Spotify Web Player `sp_dc` cookie / Bearer token sign-in, with credentials stored in `library-data.json`
+* Spotify connection with Spotify Web Player `sp_dc` / optional `sp_key` cookies using ArchiveTune's `spotifycore` TOTP token flow, with credentials stored in `library-data.json`
 * AI lyrics translation using your own OpenAI, OpenRouter, or Google Gemini API key (stored locally and excluded from exports)
 * Together Mode: LAN/VPN listening rooms with a built-in WebSocket host and joinable client
 * JSON backup/restore (favorites, playlists, stats, podcasts) and M3U/M3U8 playlist import/export
@@ -41,12 +41,13 @@ Releases provide a native Windows installer (`.exe`) and a Linux AppImage (`.App
 
 ### Spotify connection
 
-Open **Spotify** in the sidebar to connect your account either way:
+Open **Spotify** in the sidebar, then:
 
-* **Connect with Spotify** — browser OAuth with PKCE. TuneRust opens Spotify's sign-in page and receives the callback locally at `http://127.0.0.1:43857/callback`. Set a public `SPOTIFY_CLIENT_ID` (GitHub Actions repository variable or runtime environment variable) whose Spotify app allows that redirect URI.
-* **Connect Web Player** — paste an `sp_dc` cookie from `open.spotify.com` (browser Developer Tools → Application → Cookies) or a Bearer access token.
+1. Click **Open Spotify Web Player**, sign in, and open your browser Developer Tools.
+2. Under Application → Cookies → `open.spotify.com`, copy the `sp_dc` value (and optionally `sp_key`).
+3. Paste the cookies into TuneRust and click **Connect Spotify**.
 
-The resulting session is saved in `library-data.json` and can be cleared at any time with **Disconnect**. Existing sessions from earlier builds are picked up automatically. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
+TuneRust exchanges the cookies for a web-player access token using the same TOTP flow as ArchiveTune's `spotifycore`, refreshes it automatically, and persists it in `library-data.json`. Cookies and tokens are hidden from renderer state and backups, and can be cleared at any time with **Disconnect**. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
 
 ### YouTube Music account
 
@@ -117,7 +118,7 @@ TunerRust/
 │   │   ├── discord.rs         # Persistent Discord Rich Presence IPC client
 │   │   ├── listenbrainz.rs    # ListenBrainz token auth, Now Playing & scrobbling helpers
 │   │   ├── librefm.rs         # Libre.fm (GNU FM) session auth, Now Playing & scrobbling helpers
-│   │   ├── spotify.rs         # Saved Spotify session, OAuth & GraphQL helpers
+│   │   ├── spotify.rs         # ArchiveTune-compatible Spotify cookie/TOTP auth, token refresh & GraphQL helpers
 │   │   ├── ytmusic.rs         # YouTube Music InnerTube & yt-dlp resolver
 │   │   ├── ai.rs              # User-configured AI lyrics translation
 │   │   ├── together.rs        # Together Mode LAN WebSocket host/client
@@ -147,5 +148,5 @@ TuneRust is distributed under the GNU General Public License v3.0 only (`GPL-3.0
 ## 💖 Acknowledgments
 
 * [rukamori/ArchiveTune](https://github.com/rukamori/ArchiveTune) for the original Android design and inspiration.
-* TuneRust's Spotify GraphQL operations and persisted-query hashes are adapted from ArchiveTune's [GPL-3.0-licensed `spotifycore`](https://github.com/rukamori/ArchiveTune/tree/2973fbbeb805235d159dc7e2f54c04827f8eed49/spotifycore).
+* TuneRust's Spotify authentication (cookie/TOTP token exchange and refresh), GraphQL operations, and persisted-query hashes are adapted from ArchiveTune's [GPL-3.0-licensed `spotifycore`](https://github.com/rukamori/ArchiveTune/tree/main/spotifycore).
 * [mpv](https://mpv.io/) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) for audio playback and media resolution.

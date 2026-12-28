@@ -42,6 +42,7 @@ impl Store {
                     preferences.remove("spotifyAccessToken");
                     preferences.remove("spotifyRefreshToken");
                     preferences.remove("spotifySpDc");
+                    preferences.remove("spotifySpKey");
                     preferences.remove("youtubeCookie");
                     preferences.remove("aiApiKey");
                 }
@@ -60,6 +61,7 @@ impl Store {
             "accessToken": preferences.and_then(|values| values.get("spotifyAccessToken")).cloned().unwrap_or(Value::Null),
             "refreshToken": preferences.and_then(|values| values.get("spotifyRefreshToken")).cloned().unwrap_or(Value::Null),
             "spDc": preferences.and_then(|values| values.get("spotifySpDc")).cloned().unwrap_or(Value::Null),
+            "spKey": preferences.and_then(|values| values.get("spotifySpKey")).cloned().unwrap_or(Value::Null),
             "expiresAt": preferences.and_then(|values| values.get("spotifyTokenExpiresAt")).cloned().unwrap_or(Value::Null),
             "user": preferences.and_then(|values| values.get("spotifyUser")).cloned().unwrap_or(Value::Null)
         }))
@@ -1076,6 +1078,7 @@ mod tests {
                 "spotifyAccessToken": "private-access-token",
                 "spotifyRefreshToken": "private-refresh-token",
                 "spotifySpDc": "private-cookie",
+                "spotifySpKey": "private-key-cookie",
                 "spotifyTokenExpiresAt": 1234,
                 "spotifyUser": {"id": "alice"}
             }))
@@ -1086,10 +1089,12 @@ mod tests {
         assert_eq!(session["accessToken"], "private-access-token");
         assert_eq!(session["refreshToken"], "private-refresh-token");
         assert_eq!(session["spDc"], "private-cookie");
+        assert_eq!(session["spKey"], "private-key-cookie");
         let preferences = reopened.get_state().unwrap()["preferences"].clone();
         assert!(preferences.get("spotifyAccessToken").is_none());
         assert!(preferences.get("spotifyRefreshToken").is_none());
         assert!(preferences.get("spotifySpDc").is_none());
+        assert!(preferences.get("spotifySpKey").is_none());
     }
 
     #[test]

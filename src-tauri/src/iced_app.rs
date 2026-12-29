@@ -603,6 +603,37 @@ impl SearchTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpotifyTab {
+    Liked,
+    Playlists,
+}
+
+impl SpotifyTab {
+    const ALL: [Self; 2] = [Self::Liked, Self::Playlists];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Liked => "Liked Songs",
+            Self::Playlists => "Playlists",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpotifyPlaylist {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    track_count: Option<u64>,
+    #[serde(default)]
+    thumbnail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecapPeriod {
     Month,
     Year,
@@ -764,11 +795,19 @@ enum Message {
     PlaybackTick,
 
     // Spotify
-    SpotifySpDcChanged(String),
-    SpotifySpKeyChanged(String),
     SpotifyConnect,
     SpotifyAuthResult(Result<Value, String>),
     SpotifyDisconnect,
+    SpotifyDisconnectResult(Result<Value, String>),
+    SpotifyTabSelected(SpotifyTab),
+    SpotifyReloadLibrary,
+    SpotifyLikedLoaded(Result<Value, String>),
+    SpotifyPlaylistsLoaded(Result<Value, String>),
+    SpotifyOpenPlaylist(SpotifyPlaylist),
+    SpotifyBackToPlaylists,
+    SpotifyPlaylistTracksLoaded(String, Result<Value, String>),
+    SpotifyRefreshTick,
+    SpotifyRefreshResult(Result<bool, String>),
 
     // YouTube Music account
     YouTubeCookieChanged(String),
@@ -979,9 +1018,21 @@ struct App {
     // Spotify
     spotify_connected: bool,
     spotify_user_label: Option<String>,
-    spotify_sp_dc_input: String,
-    spotify_sp_key_input: String,
+    spotify_user_avatar: Option<String>,
     spotify_busy: bool,
+    spotify_refresh_busy: bool,
+    spotify_refresh_failed: bool,
+    spotify_tab: SpotifyTab,
+    spotify_liked: Vec<Track>,
+    spotify_liked_loading: bool,
+    spotify_liked_loaded: bool,
+    spotify_playlists: Vec<SpotifyPlaylist>,
+    spotify_playlists_loading: bool,
+    spotify_playlists_loaded: bool,
+    spotify_selected_playlist: Option<SpotifyPlaylist>,
+    spotify_playlist_tracks: Vec<Track>,
+    spotify_playlist_loading: bool,
+    spotify_error: Option<String>,
 
     // YouTube Music account
     youtube_connected: bool,
@@ -1084,7 +1135,75 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch(vec![playback, together])
+        let spotify = if self.spotify_connected {
+            iced::time::every(Duration::from_secs(30)).map(|_| Message::SpotifyRefreshTick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch(vec![playback, together, spotify])
+    }
+
+    fn sync_spotify_status(&mut self) {
+        if let Ok(status) = self.spotify_state.status() {
+            self.spotify_connected = status["connected"].as_bool().unwrap_or(false);
+            if let Some(user) = status.get("user").filter(|user| user.is_object()) {
+                let label = user["displayName"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| {
+                        user["id"]
+                            .as_str()
+                            .filter(|value| !value.trim().is_empty())
+                    })
+                    .map(str::to_string);
+                if label.is_some() {
+                    self.spotify_user_label = label;
+                }
+                self.spotify_user_avatar = user["avatarUrl"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    fn spotify_load_library(&mut self) -> Task<Message> {
+        if !self.spotify_connected {
+            return Task::none();
+        }
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        self.spotify_error = None;
+        self.spotify_refresh_failed = false;
+        self.spotify_liked_loading = true;
+        self.spotify_playlists_loading = true;
+        let liked_state = Arc::clone(&self.spotify_state);
+        let liked_store = Arc::clone(&store);
+        let liked_task = Task::perform(
+            async move {
+                let limit = json!(50);
+                spotify::liked_songs(&liked_state, &liked_store, Some(&limit), None).await
+            },
+            Message::SpotifyLikedLoaded,
+        );
+        let playlist_state = Arc::clone(&self.spotify_state);
+        let playlist_store = Arc::clone(&store);
+        let playlists_task = Task::perform(
+            async move {
+                let limit = json!(50);
+                spotify::playlists(&playlist_state, &playlist_store, Some(&limit)).await
+            },
+            Message::SpotifyPlaylistsLoaded,
+        );
+        Task::batch(vec![liked_task, playlists_task])
+    }
+
+    fn spotify_avatar_task(&mut self) -> Task<Message> {
+        self.spotify_user_avatar
+            .clone()
+            .map(|url| self.queue_artwork_tasks([url]))
+            .unwrap_or_else(Task::none)
     }
 
     fn apply_saved_state(&mut self, state: &Value) {
@@ -1242,9 +1361,21 @@ impl App {
 
             spotify_connected: false,
             spotify_user_label: None,
-            spotify_sp_dc_input: String::new(),
-            spotify_sp_key_input: String::new(),
+            spotify_user_avatar: None,
             spotify_busy: false,
+            spotify_refresh_busy: false,
+            spotify_refresh_failed: false,
+            spotify_tab: SpotifyTab::Liked,
+            spotify_liked: Vec::new(),
+            spotify_liked_loading: false,
+            spotify_liked_loaded: false,
+            spotify_playlists: Vec::new(),
+            spotify_playlists_loading: false,
+            spotify_playlists_loaded: false,
+            spotify_selected_playlist: None,
+            spotify_playlist_tracks: Vec::new(),
+            spotify_playlist_loading: false,
+            spotify_error: None,
 
             youtube_connected: false,
             youtube_cookie_input: String::new(),
@@ -1345,16 +1476,8 @@ impl App {
                     .unwrap_or_else(|_| json!({}));
                 match spotify::SpotifyState::new(spotify_session) {
                     Ok(spotify_state) => {
-                        let spotify_state = Arc::new(spotify_state);
-                        if let Ok(status) = spotify_state.status() {
-                            app.spotify_connected =
-                                status["connected"].as_bool().unwrap_or(false);
-                            app.spotify_user_label = status
-                                .pointer("/user/displayName")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                        }
-                        app.spotify_state = spotify_state;
+                        app.spotify_state = Arc::new(spotify_state);
+                        app.sync_spotify_status();
                     }
                     Err(error) => app.toast = Some((error, true)),
                 }
@@ -1412,6 +1535,13 @@ impl App {
                 async move { scan_directories(directories) },
                 Message::LibraryScanComplete,
             ));
+        }
+
+        if app.spotify_connected {
+            let load_task = app.spotify_load_library();
+            tasks.push(load_task);
+            let avatar_task = app.spotify_avatar_task();
+            tasks.push(avatar_task);
         }
 
         (app, Task::batch(tasks))
@@ -1546,7 +1676,11 @@ impl App {
     fn start_track(&mut self, track: Track) -> Task<Message> {
         self.pending_stream_id = None;
         self.stream_loading = false;
-        if track.path.is_some() && track.source != "podcast" && track.source != "youtube" {
+        if track.path.is_some()
+            && track.source != "podcast"
+            && track.source != "youtube"
+            && track.source != "spotify"
+        {
             return self.start_resolved_track(track, None);
         }
         let stream_url = track
@@ -1561,6 +1695,40 @@ impl App {
             return Task::perform(
                 async move {
                     let result = resolve_youtube_audio(&track.id, &resource_dir).await;
+                    (track, result)
+                },
+                |(track, result)| Message::StreamReady(track, result),
+            );
+        }
+        if track.source == "spotify" {
+            let track_value = match serde_json::to_value(&track) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.set_toast(format!("Could not prepare Spotify track: {error}"), true);
+                    return Task::none();
+                }
+            };
+            self.pending_stream_id = Some(track.id.clone());
+            self.stream_loading = true;
+            self.set_toast(
+                format!("Resolving {} through YouTube Music...", track.title),
+                false,
+            );
+            let resource_dir = resource_dir();
+            return Task::perform(
+                async move {
+                    let result = match spotify::resolve_track(&track_value, &resource_dir).await {
+                        Ok(resolved) => match resolved["url"]
+                            .as_str()
+                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            Some(url) => fetch_audio_bytes(url).await,
+                            None => Err(
+                                "YouTube Music did not return a playable stream URL.".to_string(),
+                            ),
+                        },
+                        Err(error) => Err(error),
+                    };
                     (track, result)
                 },
                 |(track, result)| Message::StreamReady(track, result),
@@ -1707,6 +1875,15 @@ impl App {
                 self.show_now_playing = false;
                 if page == Page::Recap {
                     self.refresh_recap();
+                }
+                if page == Page::Spotify
+                    && self.spotify_connected
+                    && !self.spotify_busy
+                    && !self.spotify_liked_loading
+                    && !self.spotify_playlists_loading
+                    && (!self.spotify_liked_loaded || !self.spotify_playlists_loaded)
+                {
+                    return self.spotify_load_library();
                 }
             }
             Message::ToggleNowPlaying => {
@@ -2449,8 +2626,6 @@ impl App {
                     }
                 }
             }
-            Message::SpotifySpDcChanged(input) => self.spotify_sp_dc_input = input,
-            Message::SpotifySpKeyChanged(input) => self.spotify_sp_key_input = input,
             Message::SpotifyConnect => {
                 if self.spotify_busy {
                     return Task::none();
@@ -2458,60 +2633,232 @@ impl App {
                 let Some(store) = self.store.clone() else {
                     return Task::none();
                 };
-                let sp_dc = self.spotify_sp_dc_input.trim().to_string();
-                let sp_key = self.spotify_sp_key_input.trim().to_string();
-                if sp_dc.is_empty() {
-                    self.set_toast("Enter your Spotify sp_dc cookie.", true);
-                    return Task::none();
-                }
                 let state = Arc::clone(&self.spotify_state);
                 self.spotify_busy = true;
+                self.spotify_error = None;
+                self.set_toast(
+                    "Opening Spotify sign-in. Sign in and open your library to capture the web-player token.",
+                    false,
+                );
                 return Task::perform(
-                    async move { spotify::connect(&state, &store, &sp_dc, &sp_key).await },
+                    async move { spotify::connect(&state, &store).await },
                     Message::SpotifyAuthResult,
                 );
             }
             Message::SpotifyAuthResult(result) => {
                 self.spotify_busy = false;
                 match result {
-                    Ok(payload) => {
+                    Ok(_) => {
+                        self.sync_spotify_status();
                         self.spotify_connected = true;
-                        if let Some(label) = payload
-                            .pointer("/user/displayName")
-                            .and_then(Value::as_str)
-                            .filter(|label| !label.is_empty())
-                        {
-                            self.spotify_user_label = Some(label.to_string());
-                        }
-                        self.spotify_sp_dc_input.clear();
-                        self.spotify_sp_key_input.clear();
+                        self.spotify_error = None;
+                        self.spotify_refresh_failed = false;
+                        self.spotify_tab = SpotifyTab::Liked;
+                        self.spotify_liked.clear();
+                        self.spotify_liked_loaded = false;
+                        self.spotify_playlists.clear();
+                        self.spotify_playlists_loaded = false;
+                        self.spotify_selected_playlist = None;
+                        self.spotify_playlist_tracks.clear();
                         let label = self
                             .spotify_user_label
                             .clone()
                             .unwrap_or_else(|| "Spotify User".to_string());
                         self.set_toast(format!("Connected to Spotify as {label}."), false);
+                        let load_task = self.spotify_load_library();
+                        let avatar_task = self.spotify_avatar_task();
+                        return Task::batch(vec![load_task, avatar_task]);
                     }
                     Err(err) => {
-                        self.spotify_connected = self
-                            .spotify_state
-                            .status()
-                            .ok()
-                            .and_then(|status| status["connected"].as_bool())
-                            .unwrap_or(false);
+                        self.sync_spotify_status();
+                        self.spotify_error = Some(err.clone());
                         self.set_toast(err, true);
                     }
                 }
             }
             Message::SpotifyDisconnect => {
-                if let Some(store) = &self.store {
-                    if let Err(err) = spotify::disconnect(&self.spotify_state, store) {
-                        self.set_toast(err, true);
-                    } else {
+                if self.spotify_busy {
+                    return Task::none();
+                }
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let state = Arc::clone(&self.spotify_state);
+                self.spotify_busy = true;
+                return Task::perform(
+                    async move { spotify::disconnect(&state, &store).await },
+                    Message::SpotifyDisconnectResult,
+                );
+            }
+            Message::SpotifyDisconnectResult(result) => {
+                self.spotify_busy = false;
+                match result {
+                    Ok(_) => {
                         self.spotify_connected = false;
                         self.spotify_user_label = None;
-                        self.spotify_sp_dc_input.clear();
-                        self.spotify_sp_key_input.clear();
+                        self.spotify_user_avatar = None;
+                        self.spotify_refresh_busy = false;
+                        self.spotify_refresh_failed = false;
+                        self.spotify_liked.clear();
+                        self.spotify_liked_loading = false;
+                        self.spotify_liked_loaded = false;
+                        self.spotify_playlists.clear();
+                        self.spotify_playlists_loading = false;
+                        self.spotify_playlists_loaded = false;
+                        self.spotify_selected_playlist = None;
+                        self.spotify_playlist_tracks.clear();
+                        self.spotify_playlist_loading = false;
+                        self.spotify_error = None;
+                        self.spotify_tab = SpotifyTab::Liked;
                         self.set_toast("Disconnected from Spotify.", false);
+                    }
+                    Err(err) => self.set_toast(err, true),
+                }
+            }
+            Message::SpotifyTabSelected(tab) => self.spotify_tab = tab,
+            Message::SpotifyReloadLibrary => return self.spotify_load_library(),
+            Message::SpotifyLikedLoaded(result) => {
+                self.spotify_liked_loading = false;
+                if !self.spotify_connected {
+                    return Task::none();
+                }
+                match result
+                    .and_then(|value| decode_array::<Track>(value, "Spotify liked songs"))
+                {
+                    Ok(tracks) => {
+                        self.spotify_liked = tracks;
+                        self.spotify_liked_loaded = true;
+                        let urls: Vec<String> = self
+                            .spotify_liked
+                            .iter()
+                            .filter_map(|track| track.thumbnail.clone())
+                            .take(80)
+                            .collect();
+                        return self.queue_artwork_tasks(urls);
+                    }
+                    Err(err) => {
+                        self.spotify_error = Some(err.clone());
+                        self.set_toast(err, true);
+                    }
+                }
+            }
+            Message::SpotifyPlaylistsLoaded(result) => {
+                self.spotify_playlists_loading = false;
+                if !self.spotify_connected {
+                    return Task::none();
+                }
+                match result
+                    .and_then(|value| decode_array::<SpotifyPlaylist>(value, "Spotify playlists"))
+                {
+                    Ok(playlists) => {
+                        self.spotify_playlists = playlists;
+                        self.spotify_playlists_loaded = true;
+                        let urls: Vec<String> = self
+                            .spotify_playlists
+                            .iter()
+                            .filter_map(|playlist| playlist.thumbnail.clone())
+                            .take(80)
+                            .collect();
+                        return self.queue_artwork_tasks(urls);
+                    }
+                    Err(err) => {
+                        self.spotify_error = Some(err.clone());
+                        self.set_toast(err, true);
+                    }
+                }
+            }
+            Message::SpotifyOpenPlaylist(playlist) => {
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let state = Arc::clone(&self.spotify_state);
+                let playlist_id = playlist.id.clone();
+                let message_id = playlist_id.clone();
+                self.spotify_tab = SpotifyTab::Playlists;
+                self.spotify_selected_playlist = Some(playlist);
+                self.spotify_playlist_tracks.clear();
+                self.spotify_playlist_loading = true;
+                return Task::perform(
+                    async move {
+                        let value = Value::String(playlist_id);
+                        let result = spotify::playlist_tracks(&state, &store, &value).await;
+                        (message_id, result)
+                    },
+                    |(id, result)| Message::SpotifyPlaylistTracksLoaded(id, result),
+                );
+            }
+            Message::SpotifyBackToPlaylists => {
+                self.spotify_selected_playlist = None;
+                self.spotify_playlist_tracks.clear();
+                self.spotify_playlist_loading = false;
+            }
+            Message::SpotifyPlaylistTracksLoaded(id, result) => {
+                if self
+                    .spotify_selected_playlist
+                    .as_ref()
+                    .map(|playlist| playlist.id.as_str())
+                    != Some(id.as_str())
+                {
+                    return Task::none();
+                }
+                self.spotify_playlist_loading = false;
+                if !self.spotify_connected {
+                    return Task::none();
+                }
+                match result
+                    .and_then(|value| decode_array::<Track>(value, "Spotify playlist tracks"))
+                {
+                    Ok(tracks) => {
+                        self.spotify_playlist_tracks = tracks;
+                        let urls: Vec<String> = self
+                            .spotify_playlist_tracks
+                            .iter()
+                            .filter_map(|track| track.thumbnail.clone())
+                            .take(120)
+                            .collect();
+                        return self.queue_artwork_tasks(urls);
+                    }
+                    Err(err) => {
+                        self.spotify_error = Some(err.clone());
+                        self.set_toast(err, true);
+                    }
+                }
+            }
+            Message::SpotifyRefreshTick => {
+                if !self.spotify_connected
+                    || self.spotify_busy
+                    || self.spotify_refresh_busy
+                    || self.spotify_refresh_failed
+                {
+                    return Task::none();
+                }
+                if !self.spotify_state.token_needs_refresh().unwrap_or(false) {
+                    return Task::none();
+                }
+                let Some(store) = self.store.clone() else {
+                    return Task::none();
+                };
+                let state = Arc::clone(&self.spotify_state);
+                self.spotify_refresh_busy = true;
+                return Task::perform(
+                    async move { spotify::refresh_if_needed(&state, &store).await },
+                    Message::SpotifyRefreshResult,
+                );
+            }
+            Message::SpotifyRefreshResult(result) => {
+                self.spotify_refresh_busy = false;
+                if !self.spotify_connected {
+                    return Task::none();
+                }
+                match result {
+                    Ok(_) => {
+                        self.spotify_refresh_failed = false;
+                        self.sync_spotify_status();
+                        return self.spotify_avatar_task();
+                    }
+                    Err(err) => {
+                        self.spotify_refresh_failed = true;
+                        self.set_toast(format!("Spotify session refresh failed: {err}"), true);
                     }
                 }
             }
@@ -3604,7 +3951,7 @@ impl App {
             column![
                 text("SPOTIFY BRIDGE").size(10).color(p.primary),
                 text(status_label).size(18).color(p.on_surface),
-                text("Connect with Spotify Web Player cookies. TuneRust resolves selected Spotify tracks through YouTube Music and does not stream audio from Spotify.")
+                text("Sign in with the built-in Spotify Web Player window. TuneRust captures the web-player Bearer token, refreshes it from the saved browser session, and resolves Spotify tracks through YouTube Music without streaming audio from Spotify.")
                     .size(13)
                     .color(p.on_surface_variant),
             ]
@@ -3618,68 +3965,122 @@ impl App {
 
         if self.spotify_connected {
             let account_card = container(
-                column![
-                    text("Spotify Account").size(15).color(p.on_surface),
-                    text(format!(
-                        "Signed in as {}.",
-                        self.spotify_user_label
-                            .as_deref()
-                            .unwrap_or("Spotify User")
-                    ))
-                    .size(12)
-                    .color(p.on_surface_variant),
-                    button(text("Disconnect").size(12))
-                        .padding([8, 16])
-                        .style(danger_button_style(p))
-                        .on_press(Message::SpotifyDisconnect),
+                row![
+                    self.artwork_box(self.spotify_user_avatar.as_deref(), 52.0, p),
+                    column![
+                        text(
+                            self.spotify_user_label
+                                .as_deref()
+                                .unwrap_or("Spotify User")
+                        )
+                        .size(15)
+                        .color(p.on_surface),
+                        text("Spotify Web Player session active. The access token refreshes automatically from the saved web session.")
+                            .size(12)
+                            .color(p.on_surface_variant),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill),
+                    button(
+                        text(if self.spotify_busy {
+                            "Disconnecting..."
+                        } else {
+                            "Disconnect"
+                        })
+                        .size(12),
+                    )
+                    .padding([8, 16])
+                    .style(danger_button_style(p))
+                    .on_press_maybe(if !self.spotify_busy {
+                        Some(Message::SpotifyDisconnect)
+                    } else {
+                        None
+                    }),
                 ]
-                .spacing(12),
+                .spacing(14)
+                .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(18)
             .style(move |_| card_style(p, 14.0));
             content = content.push(account_card);
+
+            let mut tabs = row![].spacing(8);
+            for tab in SpotifyTab::ALL {
+                tabs = tabs.push(
+                    button(text(tab.label()).size(12))
+                        .padding([7, 14])
+                        .style(if self.spotify_tab == tab {
+                            primary_button_style_boxed(p, 8.0)
+                        } else {
+                            ghost_button_style_boxed(p)
+                        })
+                        .on_press(Message::SpotifyTabSelected(tab)),
+                );
+            }
+            tabs = tabs.push(horizontal_space());
+            let refreshing = self.spotify_liked_loading || self.spotify_playlists_loading;
+            tabs = tabs.push(
+                button(
+                    text(if refreshing {
+                        "Refreshing..."
+                    } else {
+                        "Refresh library"
+                    })
+                    .size(12),
+                )
+                .padding([7, 14])
+                .style(secondary_button_style(p, false))
+                .on_press_maybe(if !refreshing && !self.spotify_busy {
+                    Some(Message::SpotifyReloadLibrary)
+                } else {
+                    None
+                }),
+            );
+            content = content.push(tabs);
+
+            if let Some(banner) = self.spotify_error_banner(p) {
+                content = content.push(banner);
+            }
+
+            match self.spotify_tab {
+                SpotifyTab::Liked => content = content.push(self.spotify_liked_view(p)),
+                SpotifyTab::Playlists => content = content.push(self.spotify_playlists_view(p)),
+            }
         } else {
             let connect_card = container(
                 column![
                     text("Connect Spotify Web Player").size(15).color(p.on_surface),
-                    text("Open Spotify Web Player and sign in. In browser Developer Tools, open Application -> Cookies -> open.spotify.com and copy the sp_dc value (and optionally sp_key). TuneRust exchanges these cookies for a web-player token using the same flow as ArchiveTune's spotifycore.")
+                    text("Click Connect to open the Spotify sign-in popup. The popup uses a persistent local web session, captures the Bearer token from Spotify web-player requests, and stores it securely in your local library data.")
                         .size(12)
                         .color(p.on_surface_variant),
-                    text_input("sp_dc cookie (required)", &self.spotify_sp_dc_input)
-                        .secure(true)
-                        .padding([9, 12])
-                        .style(input_style(p))
-                        .on_input(Message::SpotifySpDcChanged)
-                        .on_submit(Message::SpotifyConnect),
-                    text_input("sp_key cookie (optional)", &self.spotify_sp_key_input)
-                        .secure(true)
-                        .padding([9, 12])
-                        .style(input_style(p))
-                        .on_input(Message::SpotifySpKeyChanged)
-                        .on_submit(Message::SpotifyConnect),
+                    text(if self.spotify_busy {
+                        "Waiting for Spotify sign-in... Complete sign-in in the popup. If the token is not captured automatically, open a playlist or start a track in the Spotify window."
+                    } else {
+                        "Your Liked Songs and playlists will appear here after sign-in. The next launch refreshes the token from the saved web session."
+                    })
+                    .size(12)
+                    .color(if self.spotify_busy {
+                        p.primary
+                    } else {
+                        p.on_surface_variant
+                    }),
                     row![
                         button(
                             text(if self.spotify_busy {
-                                "Connecting..."
+                                "Waiting for sign-in..."
                             } else {
-                                "Connect Spotify"
+                                "Connect with Spotify"
                             })
-                            .size(12),
+                            .size(13),
                         )
-                        .padding([8, 16])
+                        .padding([9, 18])
                         .style(primary_button_style(p, 10.0))
-                        .on_press_maybe(if !self.spotify_busy
-                            && !self.spotify_sp_dc_input.trim().is_empty()
-                        {
+                        .on_press_maybe(if !self.spotify_busy {
                             Some(Message::SpotifyConnect)
                         } else {
                             None
                         }),
-                        button(text("Open Spotify Web Player").size(12))
-                            .padding([8, 16])
-                            .style(secondary_button_style(p, true))
-                            .on_press(Message::OpenUrl(spotify::LOGIN_URL.to_string())),
                     ]
                     .spacing(10),
                 ]
@@ -3690,9 +4091,263 @@ impl App {
             .style(move |_| card_style(p, 14.0));
 
             content = content.push(connect_card);
+            if let Some(banner) = self.spotify_error_banner(p) {
+                content = content.push(banner);
+            }
         }
 
         content.into()
+    }
+
+    fn spotify_error_banner(&self, p: SignalPalette) -> Option<Element<'_, Message>> {
+        let error = self.spotify_error.clone()?;
+        let retry = if self.spotify_connected {
+            Message::SpotifyReloadLibrary
+        } else {
+            Message::SpotifyConnect
+        };
+        Some(
+            container(
+                row![
+                    text(error)
+                        .size(12)
+                        .color(p.on_error_container)
+                        .width(Length::Fill),
+                    button(text("Retry").size(11))
+                        .padding([6, 12])
+                        .style(secondary_button_style(p, false))
+                        .on_press(retry),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.error_container)),
+                text_color: Some(p.on_error_container),
+                border: Border {
+                    color: with_alpha(p.error, 0.45),
+                    width: 1.0,
+                    radius: border::Radius::from(10.0),
+                },
+                ..container::Style::default()
+            })
+            .into(),
+        )
+    }
+
+    fn spotify_liked_view(&self, p: SignalPalette) -> Element<'_, Message> {
+        if self.spotify_liked_loading && self.spotify_liked.is_empty() {
+            return text("Loading Spotify liked songs...")
+                .size(13)
+                .color(p.on_surface_variant)
+                .into();
+        }
+        if self.spotify_liked.is_empty() {
+            return container(
+                text(if self.spotify_liked_loaded {
+                    "No liked songs were found in your Spotify library."
+                } else {
+                    "Liked songs have not loaded yet. Click Refresh library to try again."
+                })
+                .size(13)
+                .color(p.on_surface_variant),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 14.0))
+            .into();
+        }
+
+        let header = row![
+            text(format!("Liked Songs - {} tracks", self.spotify_liked.len()))
+                .size(15)
+                .color(p.on_surface),
+            horizontal_space(),
+            if self.spotify_liked_loading {
+                text("Refreshing...").size(11).color(p.on_surface_variant)
+            } else {
+                text("").size(11)
+            },
+        ]
+        .align_y(Alignment::Center);
+
+        let list = self.spotify_liked.clone();
+        let mut rows = column![].spacing(6);
+        for (idx, track) in self.spotify_liked.iter().enumerate() {
+            rows = rows.push(self.track_row(track, list.clone(), idx, p));
+        }
+        column![header, rows].spacing(8).into()
+    }
+
+    fn spotify_playlists_view(&self, p: SignalPalette) -> Element<'_, Message> {
+        if let Some(playlist) = &self.spotify_selected_playlist {
+            return self.spotify_playlist_detail_view(playlist, p);
+        }
+        if self.spotify_playlists_loading && self.spotify_playlists.is_empty() {
+            return text("Loading Spotify playlists...")
+                .size(13)
+                .color(p.on_surface_variant)
+                .into();
+        }
+        if self.spotify_playlists.is_empty() {
+            return container(
+                text(if self.spotify_playlists_loaded {
+                    "No playlists were found in your Spotify library."
+                } else {
+                    "Playlists have not loaded yet. Click Refresh library to try again."
+                })
+                .size(13)
+                .color(p.on_surface_variant),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 14.0))
+            .into();
+        }
+
+        let header = row![
+            text(format!("Playlists - {}", self.spotify_playlists.len()))
+                .size(15)
+                .color(p.on_surface),
+            horizontal_space(),
+            if self.spotify_playlists_loading {
+                text("Refreshing...").size(11).color(p.on_surface_variant)
+            } else {
+                text("").size(11)
+            },
+        ]
+        .align_y(Alignment::Center);
+
+        let mut list = column![].spacing(8);
+        for playlist in &self.spotify_playlists {
+            let name = if playlist.name.trim().is_empty() {
+                "Untitled playlist".to_string()
+            } else {
+                playlist.name.clone()
+            };
+            let count_label = match playlist.track_count {
+                Some(count) => format!(
+                    "{count} track{}",
+                    if count == 1 { "" } else { "s" }
+                ),
+                None => "Track count unavailable".to_string(),
+            };
+            let subtitle = playlist
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+                .map(|description| {
+                    format!("{count_label} - {}", limit_chars(description, 90))
+                })
+                .unwrap_or(count_label);
+            let card = button(
+                container(
+                    row![
+                        self.artwork_box(playlist.thumbnail.as_deref(), 56.0, p),
+                        column![
+                            text(limit_chars(&name, 60)).size(14).color(p.on_surface),
+                            text(subtitle).size(11).color(p.on_surface_variant),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        text("Open").size(11).color(p.primary),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 10]),
+            )
+            .padding(0)
+            .style(secondary_button_style(p, false))
+            .on_press(Message::SpotifyOpenPlaylist(playlist.clone()));
+            list = list.push(card);
+        }
+        column![header, list].spacing(8).into()
+    }
+
+    fn spotify_playlist_detail_view(
+        &self,
+        playlist: &SpotifyPlaylist,
+        p: SignalPalette,
+    ) -> Element<'_, Message> {
+        let name = if playlist.name.trim().is_empty() {
+            "Untitled playlist".to_string()
+        } else {
+            playlist.name.clone()
+        };
+        let count_label = match playlist.track_count {
+            Some(count) => format!(
+                "{} track{} in this playlist",
+                count,
+                if count == 1 { "" } else { "s" }
+            ),
+            None => "Track count unavailable".to_string(),
+        };
+
+        let mut info = column![
+            text("SPOTIFY PLAYLIST").size(10).color(p.primary),
+            text(limit_chars(&name, 90)).size(22).color(p.on_surface),
+            text(count_label).size(12).color(p.on_surface_variant),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+        if let Some(description) = playlist
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+        {
+            info = info.push(
+                text(limit_chars(description, 220))
+                    .size(12)
+                    .color(p.on_surface_variant),
+            );
+        }
+
+        let mut body = column![
+            button(text("<- Back to playlists").size(12).color(p.primary))
+                .padding([6, 12])
+                .style(ghost_button_style(p, false))
+                .on_press(Message::SpotifyBackToPlaylists),
+            container(
+                row![
+                    self.artwork_box(playlist.thumbnail.as_deref(), 96.0, p),
+                    info,
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_| card_style(p, 16.0)),
+        ]
+        .spacing(14);
+
+        if self.spotify_playlist_loading {
+            body = body.push(
+                text("Loading playlist tracks...")
+                    .size(13)
+                    .color(p.on_surface_variant),
+            );
+        } else if self.spotify_playlist_tracks.is_empty() {
+            body = body.push(
+                text("This playlist has no playable tracks.")
+                    .size(13)
+                    .color(p.on_surface_variant),
+            );
+        } else {
+            let list = self.spotify_playlist_tracks.clone();
+            let mut rows = column![].spacing(6);
+            for (idx, track) in self.spotify_playlist_tracks.iter().enumerate() {
+                rows = rows.push(self.track_row(track, list.clone(), idx, p));
+            }
+            body = body.push(rows);
+        }
+        body.into()
     }
 
     fn recap_view(&self, p: SignalPalette) -> Element<'_, Message> {

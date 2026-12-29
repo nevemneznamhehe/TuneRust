@@ -1,4 +1,4 @@
-﻿# TuneRust
+# TuneRust
 
 > **A standalone desktop music player inspired by ArchiveTune, built as a native Rust + Iced application (release 1.3.2).**
 
@@ -10,7 +10,7 @@
 
 ## 🌟 Overview
 
-TuneRust is a standalone desktop music player inspired by ArchiveTune Desktop. The desktop UI is written entirely in Rust with **Iced 0.13** and uses **rodio** for local audio playback, so there is no WebView, JavaScript runtime, or Node.js build step.
+TuneRust is a standalone desktop music player inspired by ArchiveTune Desktop. The desktop UI is written entirely in Rust with **Iced 0.13** and uses **rodio** for local audio playback. Spotify sign-in opens a dedicated native WebView popup (`wry` + `tao`) backed by a persistent web session, and there is no Node.js build step.
 
 ### Current implementation status
 
@@ -24,7 +24,7 @@ The native desktop app provides:
 * YouTube Music search, home/category feeds, collection drill-down, stream resolution, and optional account sign-in via a YouTube Music cookie header / `SAPISID`
 * Podcast search/RSS feeds with episode playback, Marketplace catalog, and local monthly/yearly listening recaps
 * ListenBrainz user-token connection and Libre.fm account connection, both with Now Playing updates and scrobbling (free services, no API key or secret required)
-* Spotify connection with Spotify Web Player `sp_dc` / optional `sp_key` cookies using ArchiveTune's `spotifycore` TOTP token flow, with credentials stored in `library-data.json`
+* Spotify sign-in through a built-in Spotify Web Player popup that captures and silently refreshes the Bearer token from the persistent web session, browses Liked Songs and playlists with artwork and track counts, and plays matched tracks through YouTube Music; credentials are stored locally in `library-data.json`
 * AI lyrics translation using your own OpenAI, OpenRouter, or Google Gemini API key (stored locally and excluded from exports)
 * Together Mode: LAN/VPN listening rooms with a built-in WebSocket host and joinable client
 * JSON backup/restore (favorites, playlists, stats, podcasts) and M3U/M3U8 playlist import/export
@@ -41,13 +41,13 @@ Releases provide a native Windows installer (`.exe`) and a Linux AppImage (`.App
 
 ### Spotify connection
 
-Open **Spotify** in the sidebar, then:
+Open **Spotify** in the sidebar and click **Connect with Spotify**. A dedicated Spotify Web Player sign-in popup opens using a persistent local web session:
 
-1. Click **Open Spotify Web Player**, sign in, and open your browser Developer Tools.
-2. Under Application → Cookies → `open.spotify.com`, copy the `sp_dc` value (and optionally `sp_key`).
-3. Paste the cookies into TuneRust and click **Connect Spotify**.
+1. Sign in with your Spotify account in the popup (or continue if the saved web session is already signed in).
+2. TuneRust captures the web-player Bearer token from successful Spotify API requests and verifies it with `/v1/me`; if it is not captured automatically, open a playlist or start a track in the popup.
+3. After sign-in, browse **Liked Songs** and **Playlists** with artwork and track counts directly in the Spotify page.
 
-TuneRust exchanges the cookies for a web-player access token using the same TOTP flow as ArchiveTune's `spotifycore`, refreshes it automatically, and persists it in `library-data.json`. Cookies and tokens are hidden from renderer state and backups, and can be cleared at any time with **Disconnect**. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
+The web session is kept in a local WebView data folder so TuneRust can silently refresh expired access tokens without showing the popup again, and the session metadata is persisted in `library-data.json`. Tokens and cookies are hidden from renderer state and backups, and **Disconnect** clears the local session and browsing data. TuneRust resolves selected Spotify tracks through YouTube Music; it does not stream audio from Spotify.
 
 ### YouTube Music account
 
@@ -82,7 +82,7 @@ TuneRust checks the latest release in `nevemneznamhehe/TunerRust` at startup and
 Install Rust via [rustup](https://rustup.rs/) and Python 3 for the yt-dlp helper script.
 
 * **Windows:** Visual Studio Build Tools with **Desktop development with C++**, the MSVC tools, and a Windows SDK.
-* **Linux:** `build-essential`, `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, `libgl1-mesa-dev`, `libx11-dev`, `libxcb1-dev`, `libxcursor-dev`, `libxi-dev`, `libxkbcommon-dev`, `libxrandr-dev`, and `libwayland-dev`.
+* **Linux:** `build-essential`, `pkg-config`, `libasound2-dev`, `libdbus-1-dev`, `libgl1-mesa-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libwebkit2gtk-4.1-dev`, `libx11-dev`, `libxcb1-dev`, `libxcursor-dev`, `libxi-dev`, `libxkbcommon-dev`, `libxrandr-dev`, and `libwayland-dev`.
 
 The build workflow downloads the pinned yt-dlp release for the current platform and verifies it against the release's SHA-256 manifest before packaging. To prepare it locally:
 
@@ -118,7 +118,7 @@ TunerRust/
 │   │   ├── discord.rs         # Persistent Discord Rich Presence IPC client
 │   │   ├── listenbrainz.rs    # ListenBrainz token auth, Now Playing & scrobbling helpers
 │   │   ├── librefm.rs         # Libre.fm (GNU FM) session auth, Now Playing & scrobbling helpers
-│   │   ├── spotify.rs         # ArchiveTune-compatible Spotify cookie/TOTP auth, token refresh & GraphQL helpers
+│   │   ├── spotify.rs         # Native Spotify popup sign-in (wry/tao), token refresh & GraphQL helpers
 │   │   ├── ytmusic.rs         # YouTube Music InnerTube & yt-dlp resolver
 │   │   ├── ai.rs              # User-configured AI lyrics translation
 │   │   ├── together.rs        # Together Mode LAN WebSocket host/client
@@ -148,5 +148,5 @@ TuneRust is distributed under the GNU General Public License v3.0 only (`GPL-3.0
 ## 💖 Acknowledgments
 
 * [rukamori/ArchiveTune](https://github.com/rukamori/ArchiveTune) for the original Android design and inspiration.
-* TuneRust's Spotify authentication (cookie/TOTP token exchange and refresh), GraphQL operations, and persisted-query hashes are adapted from ArchiveTune's [GPL-3.0-licensed `spotifycore`](https://github.com/rukamori/ArchiveTune/tree/main/spotifycore).
+* TuneRust's Spotify GraphQL operations and persisted-query hashes are adapted from ArchiveTune's [GPL-3.0-licensed `spotifycore`](https://github.com/rukamori/ArchiveTune/tree/main/spotifycore).
 * [mpv](https://mpv.io/) and [yt-dlp](https://github.com/yt-dlp/yt-dlp) for audio playback and media resolution.

@@ -59,9 +59,7 @@ impl Store {
         let preferences = data.get("preferences").and_then(Value::as_object);
         Ok(json!({
             "accessToken": preferences.and_then(|values| values.get("spotifyAccessToken")).cloned().unwrap_or(Value::Null),
-            "refreshToken": preferences.and_then(|values| values.get("spotifyRefreshToken")).cloned().unwrap_or(Value::Null),
             "spDc": preferences.and_then(|values| values.get("spotifySpDc")).cloned().unwrap_or(Value::Null),
-            "spKey": preferences.and_then(|values| values.get("spotifySpKey")).cloned().unwrap_or(Value::Null),
             "expiresAt": preferences.and_then(|values| values.get("spotifyTokenExpiresAt")).cloned().unwrap_or(Value::Null),
             "user": preferences.and_then(|values| values.get("spotifyUser")).cloned().unwrap_or(Value::Null)
         }))
@@ -1087,9 +1085,9 @@ mod tests {
         let reopened = Store::open(path).unwrap();
         let session = reopened.get_spotify_session().unwrap();
         assert_eq!(session["accessToken"], "private-access-token");
-        assert_eq!(session["refreshToken"], "private-refresh-token");
         assert_eq!(session["spDc"], "private-cookie");
-        assert_eq!(session["spKey"], "private-key-cookie");
+        assert!(session.get("refreshToken").is_none());
+        assert!(session.get("spKey").is_none());
         let preferences = reopened.get_state().unwrap()["preferences"].clone();
         assert!(preferences.get("spotifyAccessToken").is_none());
         assert!(preferences.get("spotifyRefreshToken").is_none());

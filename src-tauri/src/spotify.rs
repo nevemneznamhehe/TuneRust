@@ -1187,6 +1187,33 @@ fn new_web_event_loop<T: 'static>() -> tao::event_loop::EventLoop<T> {
     builder.build()
 }
 
+fn web_window_builder(
+    title: &str,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> tao::window::WindowBuilder {
+    let builder = WindowBuilder::new()
+        .with_title(title)
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_visible(visible)
+        .with_always_on_top(visible);
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        // Iced/winit already registered the default "Window Class" name in
+        // this process with its own window procedure. Reusing it would route
+        // tao's window messages to winit's callback and hang or crash.
+        builder
+            .with_window_classname("TuneRustSpotifyWebView")
+            .with_drag_and_drop(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn build_window_webview<'a>(
     builder: WebViewBuilder<'a>,
@@ -1258,10 +1285,7 @@ fn open_web_token_window(
     } else {
         mode.url()
     };
-    let window = WindowBuilder::new()
-        .with_title(mode.title())
-        .with_inner_size(LogicalSize::new(560.0, 760.0))
-        .with_visible(visible)
+    let window = web_window_builder(mode.title(), 560.0, 760.0, visible)
         .build(&event_loop)
         .map_err(|error| format!("Could not open Spotify sign-in window: {error}"))?;
     let mut web_context = WebContext::new(Some(data_dir));
@@ -1288,7 +1312,6 @@ fn open_web_token_window(
                 .map_err(|error| format!("Could not open Spotify web player: {error}"))?;
         }
     }
-
     let deadline = Instant::now() + mode.timeout();
     let mut captured: Option<String> = None;
     let mut closed = false;
@@ -1341,10 +1364,7 @@ fn clear_web_session() -> Result<(), String> {
     }
     let cleared = (|| -> Result<(), String> {
         let mut event_loop = new_web_event_loop::<()>();
-        let window = WindowBuilder::new()
-            .with_title("TuneRust Spotify cleanup")
-            .with_inner_size(LogicalSize::new(1.0, 1.0))
-            .with_visible(false)
+        let window = web_window_builder("TuneRust Spotify cleanup", 1.0, 1.0, false)
             .build(&event_loop)
             .map_err(|error| format!("Could not open Spotify cleanup window: {error}"))?;
         let mut web_context = WebContext::new(Some(data_dir.clone()));

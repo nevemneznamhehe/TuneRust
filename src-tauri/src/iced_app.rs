@@ -6196,10 +6196,16 @@ fn recap_period_range(period: RecapPeriod, offset: i32) -> (i64, i64, String) {
 }
 
 pub fn run() {
+    let window_icon =
+        iced::window::icon::from_file_data(include_bytes!("../icons/128x128@2x.png"), None).ok();
     let app = application("TuneRust", App::update, App::view)
         .theme(|state: &App| state.palette().iced_theme(state.theme_mode))
         .subscription(App::subscription)
-        .window_size(iced::Size::new(1280.0, 800.0));
+        .window(iced::window::Settings {
+            size: iced::Size::new(1280.0, 800.0),
+            icon: window_icon,
+            ..Default::default()
+        });
     if let Err(error) = app.run_with(App::new) {
         eprintln!("TuneRust failed to start: {error}");
     }

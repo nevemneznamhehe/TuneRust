@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/icon.png" alt="TuneRust icon" width="128" height="128" />
+</p>
+
 # TuneRust
 
-> **A standalone desktop music player inspired by ArchiveTune, built as a native Rust + Iced application (release 1.3.2).**
+> **A standalone desktop music player inspired by ArchiveTune, built as a native Rust + Iced application (release 1.3.3).**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue.svg)](https://github.com/nevemneznamhehe/TuneRust/releases)

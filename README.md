@@ -145,7 +145,7 @@ TunerRust/
 
 ## 📄 License
 
-TuneRust is distributed under the GNU General Public License v3.0 only (`GPL-3.0-only`); see `LICENSE`. The original MIT license notice is retained in `LICENSE-MIT` for MIT-licensed portions and their required notices. Third-party dependencies and bundled tools remain under their respective licenses; consult their notices and license files. GitHub release pages provide the source archive matching each binary release.
+TuneRust is distributed under the GNU General Public License v3.0 only (`GPL-3.0-only`); see `LICENSE`. Third-party dependencies and bundled tools remain under their respective licenses; consult their notices and license files. GitHub release pages provide the source archive matching each binary release.
 
 ## 💖 Acknowledgments
 

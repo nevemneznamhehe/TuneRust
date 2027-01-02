@@ -73,7 +73,7 @@ TuneRust supports both **ListenBrainz** and **Libre.fm** at the same time. Conne
 
 Discord Rich Presence maintains a persistent local IPC connection to show the current track and playback progress while music is playing and clears when playback is paused or disabled. Configure the public `DISCORD_CLIENT_ID` from a Discord Application you own as a build environment variable (GitHub Actions repository variable) **or** as a runtime environment variable. No bot token or client secret is needed. If the variable is missing, the setting remains unavailable.
 
-TuneRust checks the latest release in `nevemneznamhehe/TunerRust` at startup and from **Settings → Check Updates**, then links to that GitHub release. This is a release notification, not an automatic download or installer: users must download and install the release themselves.
+TuneRust checks the latest release in `nevemneznamhehe/TuneRust` at startup and from **Settings → Check Updates**, then links to that GitHub release. This is a release notification, not an automatic download or installer: users must download and install the release themselves.
 
 ---
 

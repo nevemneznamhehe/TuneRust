@@ -3,8 +3,8 @@ use semver::Version;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const RELEASE_URL: &str = "https://api.github.com/repos/nevemneznamhehe/TunerRust/releases/latest";
-const RELEASES_PAGE: &str = "https://github.com/nevemneznamhehe/TunerRust/releases";
+const RELEASE_URL: &str = "https://api.github.com/repos/nevemneznamhehe/TuneRust/releases/latest";
+const RELEASES_PAGE: &str = "https://github.com/nevemneznamhehe/TuneRust/releases";
 
 pub async fn check() -> Result<Value, String> {
     let current_version = env!("CARGO_PKG_VERSION");

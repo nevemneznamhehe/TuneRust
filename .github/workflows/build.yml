@@ -35,6 +35,9 @@ jobs:
       - name: Prepare bundled yt-dlp
         run: python3 scripts/prepare_ytdlp.py
 
+      - name: Run Tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build Application
         env:
           DISCORD_CLIENT_ID: ${{ vars.DISCORD_CLIENT_ID }}
@@ -88,6 +91,9 @@ jobs:
 
       - name: Prepare bundled yt-dlp
         run: python scripts/prepare_ytdlp.py
+
+      - name: Run Tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build Application
         env:

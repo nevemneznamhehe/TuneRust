@@ -302,7 +302,11 @@ pub async fn resolve_track(track: &Value, resource_dir: &std::path::Path) -> Res
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| "YouTube Music did not return a playable stream.".to_string())?;
-    Ok(json!({"url": url, "id": video_id}))
+    Ok(json!({
+        "url": url,
+        "id": video_id,
+        "user_agent": stream.get("user_agent").and_then(Value::as_str)
+    }))
 }
 
 #[cfg(test)]
@@ -1153,23 +1157,8 @@ fn valid_access_token(token: &str) -> bool {
         && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn app_data_base() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-                })
-        })
-        .unwrap_or_else(std::env::temp_dir)
-}
-
 fn webview_data_dir() -> PathBuf {
-    app_data_base()
-        .join("com.hari45wavin.tunerust")
-        .join("spotify-webview")
+    crate::app_data_root().join("spotify-webview")
 }
 
 fn new_web_event_loop<T: 'static>() -> tao::event_loop::EventLoop<T> {

@@ -831,7 +831,6 @@ async fn resolve_with_yt_dlp(video_id: &str, resource_dir: &Path) -> Result<Stri
             .to_string()
     })?;
     let video_url = format!("https://www.youtube.com/watch?v={video_id}");
-    let cookie = current_auth().map(|auth| auth.cookie);
     let output = tokio::task::spawn_blocking(move || {
         let mut command = hidden_command(executable);
         command.args([
@@ -840,6 +839,7 @@ async fn resolve_with_yt_dlp(video_id: &str, resource_dir: &Path) -> Result<Stri
             "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
             "--get-url",
             "--quiet",
+            "--no-warnings",
             "--socket-timeout",
             "15",
             "--retries",
@@ -847,9 +847,6 @@ async fn resolve_with_yt_dlp(video_id: &str, resource_dir: &Path) -> Result<Stri
             "--extractor-retries",
             "1",
         ]);
-        if let Some(cookie) = cookie {
-            command.args(["--add-header", &format!("Cookie: {cookie}")]);
-        }
         command
             .arg(&video_url)
             .output()
@@ -963,19 +960,73 @@ pub async fn stream_url(video_id: &Value, resource_dir: &Path) -> Result<Value, 
             .and_then(|format| format.get("url"))
             .and_then(Value::as_str)
         {
-            return Ok(json!({"ok": true, "url": url}));
+            return Ok(json!({"ok": true, "url": url, "user_agent": user_agent}));
         }
         errors.push(format!(
             "{name}: direct audio URLs were unavailable; this format requires signature deciphering."
         ));
     }
     match resolve_with_yt_dlp(video_id, resource_dir).await {
-        Ok(url) => Ok(json!({"ok": true, "url": url})),
+        Ok(url) => Ok(json!({"ok": true, "url": url, "user_agent": WEB_USER_AGENT})),
         Err(error) => {
             errors.push(format!("yt-dlp fallback failed: {error}"));
             Err(errors.join("; "))
         }
     }
+}
+
+pub async fn download_audio(video_id: &Value, resource_dir: &Path) -> Result<Vec<u8>, String> {
+    let video_id = video_id
+        .as_str()
+        .filter(|id| {
+            id.len() == 11
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+        .ok_or_else(|| "YouTube video id must be 11 valid characters".to_string())?;
+    let executable = find_yt_dlp(resource_dir).ok_or_else(|| {
+        "The bundled yt-dlp helper is missing. Run `python scripts/prepare_ytdlp.py` to prepare it."
+            .to_string()
+    })?;
+    let video_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = hidden_command(executable);
+        command.args([
+            "--no-playlist",
+            "--format",
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "--output",
+            "-",
+            "--quiet",
+            "--no-warnings",
+            "--no-progress",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+            "--extractor-retries",
+            "2",
+        ]);
+        command
+            .arg(&video_url)
+            .output()
+            .map_err(|error| format!("Could not start yt-dlp: {error}"))
+    })
+    .await
+    .map_err(|error| format!("yt-dlp task failed: {error}"))??;
+    if !output.status.success() {
+        let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if details.is_empty() {
+            format!("yt-dlp exited with status {}.", output.status)
+        } else {
+            format!("yt-dlp could not download this track: {details}")
+        });
+    }
+    if output.stdout.is_empty() {
+        return Err("yt-dlp returned no audio data.".to_string());
+    }
+    Ok(output.stdout)
 }
 
 pub fn account_status() -> Value {

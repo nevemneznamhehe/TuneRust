@@ -5,11 +5,11 @@ use crate::{
 use iced::{
     application, border, theme,
     widget::{
-        button, column, container, horizontal_rule, horizontal_space, image, row, scrollable,
-        slider, text, text_input, vertical_rule,
+        button, canvas, column, container, horizontal_rule, horizontal_space, image, row,
+        scrollable, slider, text, text_input, vertical_rule,
     },
-    Alignment, Background, Border, Color, Element, Length, Shadow, Subscription, Task, Theme,
-    Vector,
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Shadow, Subscription,
+    Task, Theme, Vector,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,11 +17,12 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
 
 const FALLBACK_CATEGORIES: [(&str, &str); 6] = [
     ("trending", "Trending"),
@@ -33,6 +34,223 @@ const FALLBACK_CATEGORIES: [(&str, &str); 6] = [
 ];
 
 const EQ_BAR_HEIGHTS: [f32; 12] = [7.0, 13.0, 9.0, 18.0, 11.0, 6.0, 15.0, 9.0, 19.0, 12.0, 7.0, 14.0];
+
+#[derive(Clone, Copy)]
+enum UiIcon {
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Heart,
+    HeartFilled,
+    Shuffle,
+    Repeat,
+    Back,
+    Forward,
+    ChevronDown,
+    ChevronUp,
+    Close,
+    Music,
+}
+
+#[derive(Clone, Copy)]
+struct IconCanvas {
+    icon: UiIcon,
+    color: Color,
+}
+
+impl canvas::Program<Message> for IconCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let scale = bounds.width.min(bounds.height) / 24.0;
+        let offset_x = (bounds.width - 24.0 * scale) / 2.0;
+        let offset_y = (bounds.height - 24.0 * scale) / 2.0;
+        let pt = |x: f32, y: f32| Point::new(offset_x + x * scale, offset_y + y * scale);
+        let color = self.color;
+        let stroke = |width: f32| {
+            canvas::Stroke::default()
+                .with_color(color)
+                .with_width(width * scale)
+                .with_line_cap(canvas::LineCap::Round)
+                .with_line_join(canvas::LineJoin::Round)
+        };
+        let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
+            canvas::Path::new(|builder| {
+                builder.move_to(pt(x1, y1));
+                builder.line_to(pt(x2, y2));
+            })
+        };
+        let polyline = |points: &[(f32, f32)]| {
+            canvas::Path::new(|builder| {
+                if let Some((x, y)) = points.first() {
+                    builder.move_to(pt(*x, *y));
+                }
+                for (x, y) in points.iter().skip(1) {
+                    builder.line_to(pt(*x, *y));
+                }
+            })
+        };
+
+        match self.icon {
+            UiIcon::Play => {
+                let triangle = canvas::Path::new(|builder| {
+                    builder.move_to(pt(7.5, 4.8));
+                    builder.line_to(pt(19.5, 12.0));
+                    builder.line_to(pt(7.5, 19.2));
+                    builder.close();
+                });
+                frame.fill(&triangle, color);
+                frame.stroke(&triangle, stroke(1.4));
+            }
+            UiIcon::Pause => {
+                frame.stroke(&line(8.0, 5.5, 8.0, 18.5), stroke(3.4));
+                frame.stroke(&line(16.0, 5.5, 16.0, 18.5), stroke(3.4));
+            }
+            UiIcon::Previous => {
+                let triangle = canvas::Path::new(|builder| {
+                    builder.move_to(pt(18.0, 5.0));
+                    builder.line_to(pt(8.5, 12.0));
+                    builder.line_to(pt(18.0, 19.0));
+                    builder.close();
+                });
+                frame.fill(&triangle, color);
+                frame.stroke(&triangle, stroke(1.2));
+                frame.stroke(&line(5.5, 5.0, 5.5, 19.0), stroke(2.6));
+            }
+            UiIcon::Next => {
+                let triangle = canvas::Path::new(|builder| {
+                    builder.move_to(pt(6.0, 5.0));
+                    builder.line_to(pt(15.5, 12.0));
+                    builder.line_to(pt(6.0, 19.0));
+                    builder.close();
+                });
+                frame.fill(&triangle, color);
+                frame.stroke(&triangle, stroke(1.2));
+                frame.stroke(&line(18.5, 5.0, 18.5, 19.0), stroke(2.6));
+            }
+            UiIcon::Heart | UiIcon::HeartFilled => {
+                let heart = canvas::Path::new(|builder| {
+                    builder.move_to(pt(12.0, 20.5));
+                    builder.bezier_curve_to(pt(9.0, 18.4), pt(2.5, 14.0), pt(2.5, 8.7));
+                    builder.bezier_curve_to(pt(2.5, 5.5), pt(4.9, 3.5), pt(7.8, 3.5));
+                    builder.bezier_curve_to(pt(9.8, 3.5), pt(11.2, 4.6), pt(12.0, 6.1));
+                    builder.bezier_curve_to(pt(12.8, 4.6), pt(14.2, 3.5), pt(16.2, 3.5));
+                    builder.bezier_curve_to(pt(19.1, 3.5), pt(21.5, 5.5), pt(21.5, 8.7));
+                    builder.bezier_curve_to(pt(21.5, 14.0), pt(15.0, 18.4), pt(12.0, 20.5));
+                    builder.close();
+                });
+                if matches!(self.icon, UiIcon::HeartFilled) {
+                    frame.fill(&heart, color);
+                } else {
+                    frame.stroke(&heart, stroke(1.9));
+                }
+            }
+            UiIcon::Shuffle => {
+                let path = canvas::Path::new(|builder| {
+                    builder.move_to(pt(3.0, 7.0));
+                    builder.line_to(pt(6.0, 7.0));
+                    builder.bezier_curve_to(pt(9.5, 7.0), pt(11.5, 12.0), pt(14.5, 15.5));
+                    builder.bezier_curve_to(pt(15.6, 16.8), pt(16.5, 17.0), pt(17.5, 17.0));
+                    builder.line_to(pt(20.0, 17.0));
+                    builder.move_to(pt(3.0, 17.0));
+                    builder.line_to(pt(6.0, 17.0));
+                    builder.bezier_curve_to(pt(8.5, 17.0), pt(10.0, 15.5), pt(11.5, 13.5));
+                    builder.move_to(pt(16.5, 4.5));
+                    builder.line_to(pt(20.0, 7.0));
+                    builder.line_to(pt(16.5, 9.5));
+                    builder.move_to(pt(16.5, 14.5));
+                    builder.line_to(pt(20.0, 17.0));
+                    builder.line_to(pt(16.5, 19.5));
+                });
+                frame.stroke(&path, stroke(1.9));
+            }
+            UiIcon::Repeat => {
+                let path = canvas::Path::new(|builder| {
+                    builder.move_to(pt(17.0, 2.5));
+                    builder.line_to(pt(20.5, 6.0));
+                    builder.line_to(pt(17.0, 9.5));
+                    builder.move_to(pt(20.5, 6.0));
+                    builder.line_to(pt(7.0, 6.0));
+                    builder.bezier_curve_to(pt(4.5, 6.0), pt(2.5, 8.0), pt(2.5, 10.5));
+                    builder.line_to(pt(2.5, 12.0));
+                    builder.move_to(pt(7.0, 21.5));
+                    builder.line_to(pt(3.5, 18.0));
+                    builder.line_to(pt(7.0, 14.5));
+                    builder.move_to(pt(3.5, 18.0));
+                    builder.line_to(pt(17.0, 18.0));
+                    builder.bezier_curve_to(pt(19.5, 18.0), pt(21.5, 16.0), pt(21.5, 13.5));
+                    builder.line_to(pt(21.5, 12.0));
+                });
+                frame.stroke(&path, stroke(1.9));
+            }
+            UiIcon::Back => {
+                let path = polyline(&[(11.0, 5.0), (4.0, 12.0), (11.0, 19.0)]);
+                frame.stroke(&path, stroke(2.0));
+                frame.stroke(&line(4.0, 12.0, 20.0, 12.0), stroke(2.0));
+            }
+            UiIcon::Forward => {
+                let path = polyline(&[(13.0, 5.0), (20.0, 12.0), (13.0, 19.0)]);
+                frame.stroke(&path, stroke(2.0));
+                frame.stroke(&line(4.0, 12.0, 20.0, 12.0), stroke(2.0));
+            }
+            UiIcon::ChevronDown => {
+                frame.stroke(&polyline(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]), stroke(2.0));
+            }
+            UiIcon::ChevronUp => {
+                frame.stroke(&polyline(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]), stroke(2.0));
+            }
+            UiIcon::Close => {
+                frame.stroke(&line(6.5, 6.5, 17.5, 17.5), stroke(2.0));
+                frame.stroke(&line(17.5, 6.5, 6.5, 17.5), stroke(2.0));
+            }
+            UiIcon::Music => {
+                frame.fill(&canvas::Path::circle(pt(7.0, 17.5), 2.4 * scale), color);
+                frame.fill(&canvas::Path::circle(pt(16.5, 15.8), 2.4 * scale), color);
+                frame.stroke(&line(9.4, 17.5, 9.4, 6.5), stroke(1.8));
+                frame.stroke(&line(18.9, 15.8, 18.9, 4.8), stroke(1.8));
+                frame.stroke(&polyline(&[(9.4, 6.5), (18.9, 4.8)]), stroke(1.8));
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn ui_icon(icon: UiIcon, size: f32, color: Color) -> Element<'static, Message> {
+    canvas(IconCanvas { icon, color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+fn icon_text<'a>(
+    icon: UiIcon,
+    label: impl Into<String>,
+    size: f32,
+    color: Color,
+) -> Element<'a, Message> {
+    row![
+        ui_icon(icon, size + 1.0, color),
+        text(label.into()).size(size).color(color),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn app_logo_handle() -> image::Handle {
+    static LOGO: OnceLock<image::Handle> = OnceLock::new();
+    LOGO.get_or_init(|| image::Handle::from_bytes(APP_ICON_PNG.to_vec()))
+        .clone()
+}
 
 // ============================================================================
 // TuneRust Signal Design System (exact parity with src/renderer/styles/globals.css)
@@ -109,64 +327,64 @@ impl SignalPalette {
     fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
-                surface: rgb(0x08, 0x0c, 0x12),
-                surface_container: rgb(0x0c, 0x12, 0x1b),
-                surface_container_high: rgb(0x12, 0x1b, 0x27),
-                surface_container_highest: rgb(0x1a, 0x27, 0x34),
-                outline: rgb(0x63, 0x79, 0x85),
-                outline_variant: rgb(0x29, 0x39, 0x45),
-                on_surface: rgb(0xe6, 0xf0, 0xf2),
-                on_surface_variant: rgb(0x9a, 0xad, 0xb6),
-                primary: rgb(0x75, 0xf3, 0xd0),
-                on_primary: rgb(0x06, 0x23, 0x1d),
-                primary_container: rgb(0x10, 0x42, 0x37),
-                on_primary_container: rgb(0xb6, 0xff, 0xe9),
-                secondary: rgb(0xc4, 0xf4, 0x6f),
-                tertiary: rgb(0xc5, 0xa5, 0xff),
-                error: rgb(0xff, 0x82, 0x96),
-                error_container: rgba(0x52, 0x14, 0x22, 0.85),
-                on_error_container: rgb(0xff, 0xc7, 0xd0),
-                hero_bg: rgb(0x0d, 0x18, 0x21),
+                surface: rgb(0x07, 0x07, 0x08),
+                surface_container: rgb(0x0d, 0x0d, 0x10),
+                surface_container_high: rgb(0x16, 0x16, 0x1a),
+                surface_container_highest: rgb(0x21, 0x21, 0x27),
+                outline: rgb(0x8a, 0x77, 0x6c),
+                outline_variant: rgb(0x3a, 0x2c, 0x24),
+                on_surface: rgb(0xff, 0xf3, 0xea),
+                on_surface_variant: rgb(0xc7, 0xb1, 0xa3),
+                primary: rgb(0xff, 0x7a, 0x2f),
+                on_primary: rgb(0x1c, 0x0d, 0x05),
+                primary_container: rgb(0x4a, 0x20, 0x0a),
+                on_primary_container: rgb(0xff, 0xd7, 0xbd),
+                secondary: rgb(0xff, 0xb0, 0x4a),
+                tertiary: rgb(0xff, 0xd1, 0x66),
+                error: rgb(0xff, 0x6b, 0x7a),
+                error_container: rgba(0x52, 0x12, 0x18, 0.88),
+                on_error_container: rgb(0xff, 0xc7, 0xcc),
+                hero_bg: rgb(0x14, 0x0d, 0x08),
             },
             ThemeMode::Amoled => Self {
                 surface: rgb(0x00, 0x00, 0x00),
-                surface_container: rgb(0x05, 0x07, 0x0a),
-                surface_container_high: rgb(0x0e, 0x13, 0x1a),
-                surface_container_highest: rgb(0x16, 0x1e, 0x29),
-                outline: rgb(0x63, 0x79, 0x85),
-                outline_variant: rgb(0x1f, 0x2a, 0x33),
-                on_surface: rgb(0xee, 0xf6, 0xf7),
-                on_surface_variant: rgb(0x96, 0xa9, 0xb2),
-                primary: rgb(0x75, 0xf3, 0xd0),
-                on_primary: rgb(0x06, 0x23, 0x1d),
-                primary_container: rgb(0x0e, 0x38, 0x2e),
-                on_primary_container: rgb(0xb6, 0xff, 0xe9),
-                secondary: rgb(0xc4, 0xf4, 0x6f),
-                tertiary: rgb(0xc5, 0xa5, 0xff),
-                error: rgb(0xff, 0x82, 0x96),
-                error_container: rgba(0x47, 0x10, 0x1d, 0.9),
-                on_error_container: rgb(0xff, 0xc7, 0xd0),
-                hero_bg: rgb(0x08, 0x10, 0x17),
+                surface_container: rgb(0x07, 0x07, 0x08),
+                surface_container_high: rgb(0x10, 0x0f, 0x10),
+                surface_container_highest: rgb(0x1b, 0x18, 0x16),
+                outline: rgb(0x9a, 0x83, 0x75),
+                outline_variant: rgb(0x33, 0x25, 0x1d),
+                on_surface: rgb(0xff, 0xf5, 0xed),
+                on_surface_variant: rgb(0xc2, 0xac, 0x9e),
+                primary: rgb(0xff, 0x7a, 0x2f),
+                on_primary: rgb(0x1c, 0x0d, 0x05),
+                primary_container: rgb(0x3d, 0x19, 0x07),
+                on_primary_container: rgb(0xff, 0xd7, 0xbd),
+                secondary: rgb(0xff, 0xb0, 0x4a),
+                tertiary: rgb(0xff, 0xd1, 0x66),
+                error: rgb(0xff, 0x6b, 0x7a),
+                error_container: rgba(0x47, 0x10, 0x15, 0.92),
+                on_error_container: rgb(0xff, 0xc7, 0xcc),
+                hero_bg: rgb(0x0b, 0x06, 0x03),
             },
             ThemeMode::Light => Self {
-                surface: rgb(0xf4, 0xf7, 0xf9),
+                surface: rgb(0xff, 0xf8, 0xf2),
                 surface_container: rgb(0xff, 0xff, 0xff),
-                surface_container_high: rgb(0xe9, 0xef, 0xf3),
-                surface_container_highest: rgb(0xdb, 0xe4, 0xea),
-                outline: rgb(0x6f, 0x84, 0x91),
-                outline_variant: rgb(0xc8, 0xd4, 0xdc),
-                on_surface: rgb(0x10, 0x19, 0x20),
-                on_surface_variant: rgb(0x4f, 0x63, 0x70),
-                primary: rgb(0x0b, 0x7a, 0x62),
+                surface_container_high: rgb(0xf7, 0xec, 0xe3),
+                surface_container_highest: rgb(0xef, 0xdf, 0xd2),
+                outline: rgb(0x9a, 0x7b, 0x6b),
+                outline_variant: rgb(0xe3, 0xcd, 0xbe),
+                on_surface: rgb(0x1f, 0x14, 0x0d),
+                on_surface_variant: rgb(0x6b, 0x55, 0x47),
+                primary: rgb(0xd9, 0x54, 0x0f),
                 on_primary: rgb(0xff, 0xff, 0xff),
-                primary_container: rgb(0xc9, 0xf7, 0xea),
-                on_primary_container: rgb(0x06, 0x2e, 0x25),
-                secondary: rgb(0x47, 0x6c, 0x0c),
-                tertiary: rgb(0x5b, 0x35, 0xa3),
+                primary_container: rgb(0xff, 0xe0, 0xcc),
+                on_primary_container: rgb(0x4a, 0x1b, 0x04),
+                secondary: rgb(0xb4, 0x5f, 0x00),
+                tertiary: rgb(0x9a, 0x5a, 0x00),
                 error: rgb(0xba, 0x1a, 0x3c),
                 error_container: rgb(0xff, 0xe0, 0xe5),
                 on_error_container: rgb(0x4f, 0x06, 0x15),
-                hero_bg: rgb(0xe8, 0xf4, 0xf1),
+                hero_bg: rgb(0xff, 0xef, 0xe2),
             },
         }
     }
@@ -784,6 +1002,7 @@ enum Message {
     // Playback, Queue, Lyrics, SponsorBlock
     PlayTrack(Track),
     PlayFromList(Vec<Track>, usize),
+    ShuffleList(Vec<Track>),
     TogglePlayback,
     SkipNext,
     SkipPrev,
@@ -1718,15 +1937,10 @@ impl App {
             return Task::perform(
                 async move {
                     let result = match spotify::resolve_track(&track_value, &resource_dir).await {
-                        Ok(resolved) => match resolved["url"]
-                            .as_str()
-                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-                        {
-                            Some(url) => fetch_audio_bytes(url).await,
-                            None => Err(
-                                "YouTube Music did not return a playable stream URL.".to_string(),
-                            ),
-                        },
+                        Ok(resolved) => {
+                            let video_id = resolved["id"].as_str();
+                            fetch_resolved_audio(&resolved, video_id, &resource_dir).await
+                        }
                         Err(error) => Err(error),
                     };
                     (track, result)
@@ -1740,7 +1954,7 @@ impl App {
             self.set_toast(format!("Loading stream for {}...", track.title), false);
             return Task::perform(
                 async move {
-                    let result = fetch_audio_bytes(&url).await;
+                    let result = fetch_audio_bytes(&url, None).await;
                     (track, result)
                 },
                 |(track, result)| Message::StreamReady(track, result),
@@ -2380,6 +2594,27 @@ impl App {
                     self.queue_index = Some(index);
                     return self.start_track(track);
                 }
+            }
+            Message::ShuffleList(mut list) => {
+                if list.is_empty() {
+                    return Task::none();
+                }
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                let mut state = (nanos ^ (list.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+                for i in (1..list.len()).rev() {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let j = (state as usize) % (i + 1);
+                    list.swap(i, j);
+                }
+                let first = list[0].clone();
+                self.queue = list;
+                self.queue_index = Some(0);
+                return self.start_track(first);
             }
             Message::TogglePlayback => match self.audio.toggle() {
                 Ok(playing) => {
@@ -3279,25 +3514,29 @@ impl App {
     }
 
     fn sidebar_view(&self, p: SignalPalette) -> Element<'_, Message> {
-        let brand_mark = container(text("TR").size(15).color(p.primary))
-            .width(Length::Fixed(40.0))
-            .height(Length::Fixed(40.0))
-            .center_x(Length::Fixed(40.0))
-            .center_y(Length::Fixed(40.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(with_alpha(p.primary, 0.12))),
-                border: Border {
-                    color: with_alpha(p.primary, 0.35),
-                    width: 1.0,
-                    radius: border::Radius::from(12.0),
-                },
-                shadow: Shadow {
-                    color: with_alpha(p.primary, 0.15),
-                    offset: Vector::new(0.0, 0.0),
-                    blur_radius: 14.0,
-                },
-                text_color: Some(p.primary),
-            });
+        let brand_mark = container(
+            image(app_logo_handle())
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .content_fit(iced::ContentFit::Contain),
+        )
+        .width(Length::Fixed(40.0))
+        .height(Length::Fixed(40.0))
+        .center_x(Length::Fixed(40.0))
+        .center_y(Length::Fixed(40.0))
+        .style(move |_| container::Style {
+            border: Border {
+                color: with_alpha(p.primary, 0.25),
+                width: 1.0,
+                radius: border::Radius::from(10.0),
+            },
+            shadow: Shadow {
+                color: with_alpha(p.primary, 0.15),
+                offset: Vector::new(0.0, 0.0),
+                blur_radius: 12.0,
+            },
+            ..container::Style::default()
+        });
 
         let brand = row![
             brand_mark,
@@ -3503,7 +3742,7 @@ impl App {
                     .padding([4, 12])
                     .style(primary_button_style(p, 8.0))
                     .on_press(Message::OpenUrl(url)),
-                button(text("×").size(14).color(p.on_primary_container))
+                button(ui_icon(UiIcon::Close, 14.0, p.on_primary_container))
                     .padding([2, 8])
                     .style(ghost_button_style(p, false))
                     .on_press(Message::DismissUpdate),
@@ -3532,10 +3771,7 @@ impl App {
                 .height(Length::Fixed(size))
                 .content_fit(iced::ContentFit::Cover)
                 .into(),
-            _ => text("♫")
-                .size((size * 0.38).max(13.0))
-                .color(p.primary)
-                .into(),
+            _ => ui_icon(UiIcon::Music, (size * 0.38).max(13.0), p.primary),
         };
         container(content)
             .width(Length::Fixed(size))
@@ -3774,7 +4010,7 @@ impl App {
     fn collection_detail_view(&self, item: &CollectionItem, p: SignalPalette) -> Element<'_, Message> {
         let list = self.collection_tracks.clone();
         let mut content = column![
-            button(text("← Back").size(12).color(p.primary))
+            button(icon_text(UiIcon::Back, "Back", 12.0, p.primary))
                 .padding([6, 12])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::CloseCollection),
@@ -3797,6 +4033,7 @@ impl App {
             .width(Length::Fill)
             .padding(18)
             .style(move |_| card_style(p, 16.0)),
+            self.playlist_controls(list.clone(), p),
         ]
         .spacing(16);
 
@@ -4174,11 +4411,12 @@ impl App {
         .align_y(Alignment::Center);
 
         let list = self.spotify_liked.clone();
+        let controls = self.playlist_controls(list.clone(), p);
         let mut rows = column![].spacing(6);
         for (idx, track) in self.spotify_liked.iter().enumerate() {
             rows = rows.push(self.track_row(track, list.clone(), idx, p));
         }
-        column![header, rows].spacing(8).into()
+        column![header, controls, rows].spacing(8).into()
     }
 
     fn spotify_playlists_view(&self, p: SignalPalette) -> Element<'_, Message> {
@@ -4309,7 +4547,7 @@ impl App {
         }
 
         let mut body = column![
-            button(text("<- Back to playlists").size(12).color(p.primary))
+            button(icon_text(UiIcon::Back, "Back to playlists", 12.0, p.primary))
                 .padding([6, 12])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::SpotifyBackToPlaylists),
@@ -4326,6 +4564,7 @@ impl App {
             .style(move |_| card_style(p, 16.0)),
         ]
         .spacing(14);
+        body = body.push(self.playlist_controls(self.spotify_playlist_tracks.clone(), p));
 
         if self.spotify_playlist_loading {
             body = body.push(
@@ -4379,14 +4618,14 @@ impl App {
 
         let nav_bar = container(
             row![
-                button(text("← Prev").size(12))
+                button(icon_text(UiIcon::Back, "Prev", 12.0, p.on_surface))
                     .padding([6, 12])
                     .style(ghost_button_style(p, false))
                     .on_press(Message::RecapShift(-1)),
                 horizontal_space(),
                 text(period_label.to_uppercase()).size(12).color(p.on_surface),
                 horizontal_space(),
-                button(text("Next →").size(12))
+                button(icon_text(UiIcon::Forward, "Next", 12.0, p.on_surface))
                     .padding([6, 12])
                     .style(ghost_button_style(p, false))
                     .on_press_maybe(if self.recap_offset < 0 {
@@ -4577,7 +4816,7 @@ impl App {
                         let tracks = pl.tracks.clone();
                         let mut view = column![
                             row![
-                                button(text("← Playlists").size(12).color(p.primary))
+                                button(icon_text(UiIcon::Back, "Playlists", 12.0, p.primary))
                                     .padding([6, 12])
                                     .style(ghost_button_style(p, false))
                                     .on_press(Message::OpenPlaylist(None)),
@@ -4601,6 +4840,7 @@ impl App {
                             text(format!("{} tracks", pl.tracks.len()))
                                 .size(12)
                                 .color(p.on_surface_variant),
+                            self.playlist_controls(tracks.clone(), p),
                         ]
                         .spacing(12);
                         for (idx, track) in tracks.iter().enumerate() {
@@ -4715,7 +4955,7 @@ impl App {
         if let Some(feed) = &self.podcast_feed {
             let show = &feed["show"];
             content = content.push(
-                button(text("← Back to Podcasts").size(12).color(p.primary))
+                button(icon_text(UiIcon::Back, "Back to Podcasts", 12.0, p.primary))
                     .padding([6, 12])
                     .style(ghost_button_style(p, false))
                     .on_press(Message::ClosePodcastFeed),
@@ -5455,6 +5695,37 @@ impl App {
         .into()
     }
 
+    fn playlist_controls(
+        &self,
+        tracks: Vec<Track>,
+        p: SignalPalette,
+    ) -> Element<'static, Message> {
+        let enabled = !tracks.is_empty();
+        let play_msg = enabled.then(|| Message::PlayFromList(tracks.clone(), 0));
+        let shuffle_msg = enabled.then(|| Message::ShuffleList(tracks));
+        row![
+            button(icon_text(UiIcon::Play, "Play all", 12.0, p.on_primary))
+                .padding([7, 14])
+                .style(primary_button_style(p, 9.0))
+                .on_press_maybe(play_msg),
+            button(icon_text(UiIcon::Shuffle, "Shuffle", 12.0, p.on_surface))
+                .padding([7, 12])
+                .style(secondary_button_style(p, false))
+                .on_press_maybe(shuffle_msg),
+            button(ui_icon(UiIcon::Previous, 14.0, p.on_surface))
+                .padding([7, 9])
+                .style(secondary_button_style(p, false))
+                .on_press_maybe(enabled.then_some(Message::SkipPrev)),
+            button(ui_icon(UiIcon::Next, 14.0, p.on_surface))
+                .padding([7, 9])
+                .style(secondary_button_style(p, false))
+                .on_press_maybe(enabled.then_some(Message::SkipNext)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
     fn track_row(
         &self,
         track: &Track,
@@ -5489,20 +5760,36 @@ impl App {
                 text(format_time(track.duration as f32))
                     .size(11)
                     .color(p.on_surface_variant),
-                button(text(if is_current && self.is_playing { "❚❚" } else { "▶" }).size(11))
-                    .padding([6, 11])
-                    .style(if is_current {
-                        primary_button_style_boxed(p, 8.0)
+                button(ui_icon(
+                    if is_current && self.is_playing {
+                        UiIcon::Pause
                     } else {
-                        secondary_button_style_boxed(p, false)
-                    })
-                    .on_press(Message::PlayFromList(queue_list, index)),
-                button(text(if is_favorite { "♥" } else { "♡" }).size(14).color(if is_favorite {
-                    p.primary
+                        UiIcon::Play
+                    },
+                    13.0,
+                    if is_current { p.on_primary } else { p.on_surface },
+                ))
+                .padding([6, 10])
+                .style(if is_current {
+                    primary_button_style_boxed(p, 8.0)
                 } else {
-                    p.on_surface_variant
-                }))
-                .padding([5, 9])
+                    secondary_button_style_boxed(p, false)
+                })
+                .on_press(Message::PlayFromList(queue_list, index)),
+                button(ui_icon(
+                    if is_favorite {
+                        UiIcon::HeartFilled
+                    } else {
+                        UiIcon::Heart
+                    },
+                    15.0,
+                    if is_favorite {
+                        p.primary
+                    } else {
+                        p.on_surface_variant
+                    },
+                ))
+                .padding([5, 8])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::ToggleFavorite(track.clone())),
             ]
@@ -5555,9 +5842,15 @@ impl App {
                         .color(p.on_surface_variant),
                 ]
                 .spacing(2),
-                text(if self.show_now_playing { "▾" } else { "▴" })
-                    .size(13)
-                    .color(p.on_surface_variant),
+                ui_icon(
+                    if self.show_now_playing {
+                        UiIcon::ChevronDown
+                    } else {
+                        UiIcon::ChevronUp
+                    },
+                    14.0,
+                    p.on_surface_variant,
+                ),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -5567,16 +5860,24 @@ impl App {
         .on_press(Message::ToggleNowPlaying);
 
         let controls = row![
-            button(text("⏮").size(14))
+            button(ui_icon(UiIcon::Previous, 16.0, p.on_surface))
                 .padding([8, 10])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::SkipPrev),
-            button(text(if self.is_playing { "❚❚" } else { "▶" }).size(14))
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
-                .style(primary_button_style(p, 999.0))
-                .on_press(Message::TogglePlayback),
-            button(text("⏭").size(14))
+            button(ui_icon(
+                if self.is_playing {
+                    UiIcon::Pause
+                } else {
+                    UiIcon::Play
+                },
+                17.0,
+                p.on_primary,
+            ))
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(40.0))
+            .style(primary_button_style(p, 999.0))
+            .on_press(Message::TogglePlayback),
+            button(ui_icon(UiIcon::Next, 16.0, p.on_surface))
                 .padding([8, 10])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::SkipNext),
@@ -5589,11 +5890,19 @@ impl App {
             controls,
             row![
                 horizontal_space(),
-                button(text(if is_fav { "♥" } else { "♡" }).size(15).color(if is_fav {
-                    p.primary
-                } else {
-                    p.on_surface_variant
-                }))
+                button(ui_icon(
+                    if is_fav {
+                        UiIcon::HeartFilled
+                    } else {
+                        UiIcon::Heart
+                    },
+                    16.0,
+                    if is_fav {
+                        p.primary
+                    } else {
+                        p.on_surface_variant
+                    },
+                ))
                 .padding([6, 8])
                 .style(ghost_button_style(p, false))
                 .on_press(Message::ToggleFavorite(track.clone())),
@@ -5606,6 +5915,7 @@ impl App {
                 .color(p.on_surface_variant),
                 text("VOL").size(9).color(p.on_surface_variant),
                 slider(0.0..=1.0, self.volume, Message::VolumeChanged)
+                    .step(0.01_f32)
                     .width(Length::Fixed(92.0))
                     .style(slider_style(p, false)),
             ]
@@ -5762,7 +6072,7 @@ impl App {
                 row![
                     text("NOW PLAYING").size(10).color(p.primary),
                     horizontal_space(),
-                    button(text("Close ▾").size(12))
+                    button(icon_text(UiIcon::Close, "Close", 12.0, p.on_surface))
                         .padding([6, 14])
                         .style(secondary_button_style(p, false))
                         .on_press(Message::ToggleNowPlaying),
@@ -5850,8 +6160,10 @@ fn limit_chars(value: &str, max: usize) -> String {
 fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -5881,24 +6193,52 @@ fn resource_dir() -> PathBuf {
 
 async fn resolve_youtube_audio(video_id: &str, resource_dir: &std::path::Path) -> Result<Vec<u8>, String> {
     let resolved = ytmusic::stream_url(&Value::String(video_id.to_string()), resource_dir).await?;
+    fetch_resolved_audio(&resolved, Some(video_id), resource_dir).await
+}
+
+async fn fetch_resolved_audio(
+    resolved: &Value,
+    video_id: Option<&str>,
+    resource_dir: &std::path::Path,
+) -> Result<Vec<u8>, String> {
     let url = resolved["url"]
         .as_str()
         .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
         .ok_or_else(|| "YouTube Music did not return a playable stream URL.".to_string())?;
-    fetch_audio_bytes(url).await
+    let user_agent = resolved["user_agent"].as_str();
+    match fetch_audio_bytes(url, user_agent).await {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => {
+            let Some(video_id) = video_id.filter(|id| id.len() == 11) else {
+                return Err(error);
+            };
+            match ytmusic::download_audio(&Value::String(video_id.to_string()), resource_dir).await {
+                Ok(bytes) => Ok(bytes),
+                Err(fallback) => Err(format!("{error} (yt-dlp fallback: {fallback})")),
+            }
+        }
+    }
 }
 
-async fn fetch_audio_bytes(url: &str) -> Result<Vec<u8>, String> {
+async fn fetch_audio_bytes(url: &str, user_agent: Option<&str>) -> Result<Vec<u8>, String> {
     const MAX_STREAM_BYTES: usize = 512 * 1024 * 1024;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent(concat!("TuneRust/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("Could not create audio stream client: {error}"))?;
-    let mut response = client
+    let mut request = client
         .get(url)
+        .header("Referer", "https://www.youtube.com/")
+        .header(
+            reqwest::header::USER_AGENT,
+            user_agent.unwrap_or(concat!("TuneRust/", env!("CARGO_PKG_VERSION"))),
+        );
+    if user_agent.is_some() {
+        request = request.header(reqwest::header::RANGE, "bytes=0-");
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|error| format!("Could not open the audio stream: {error}"))?;
@@ -5938,18 +6278,7 @@ async fn fetch_artwork_bytes(url: &str) -> Option<Vec<u8>> {
 }
 
 fn data_file() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-                })
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("com.hari45wavin.tunerust")
-        .join("library-data.json")
+    crate::app_data_root().join("library-data.json")
 }
 
 fn decode_array<T: DeserializeOwned>(value: Value, label: &str) -> Result<Vec<T>, String> {

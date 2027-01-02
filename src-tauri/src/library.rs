@@ -170,7 +170,8 @@ mod tests {
 
     #[test]
     fn unreadable_audio_metadata_falls_back_to_filename() {
-        let metadata = metadata_for_path(Path::new("C:\\Music\\01 - Song.mp3"));
+        let path = std::path::PathBuf::from("Music").join("01 - Song.mp3");
+        let metadata = metadata_for_path(&path);
 
         assert_eq!(metadata.title, "01 - Song");
         assert_eq!(metadata.artist, "Unknown Artist");

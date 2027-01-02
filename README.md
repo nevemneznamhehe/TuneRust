@@ -4,7 +4,7 @@
 
 # TuneRust
 
-> **A standalone desktop music player inspired by ArchiveTune, built as a native Rust + Iced application (release 1.3.3).**
+> **A standalone native Rust + Iced desktop music player (release 1.3.3).**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue.svg)](https://github.com/nevemneznamhehe/TuneRust/releases)
@@ -14,7 +14,7 @@
 
 ## 🌟 Overview
 
-TuneRust is a standalone desktop music player inspired by ArchiveTune Desktop. The desktop UI is written entirely in Rust with **Iced 0.13** and uses **rodio** for local audio playback. Spotify sign-in opens a dedicated native WebView popup (`wry` + `tao`) backed by a persistent web session, and there is no Node.js build step.
+TuneRust is a standalone native desktop music player. The desktop UI is written entirely in Rust with **Iced 0.13** and uses **rodio** for local audio playback. Spotify sign-in opens a dedicated native WebView popup (`wry` + `tao`) backed by a persistent web session, and there is no Node.js build step.
 
 ### Current implementation status
 
@@ -34,8 +34,6 @@ The native desktop app provides:
 * JSON backup/restore (favorites, playlists, stats, podcasts) and M3U/M3U8 playlist import/export
 * Discord Rich Presence with a persistent IPC connection (build/runtime `DISCORD_CLIENT_ID`)
 * GitHub release update checks
-
-The repository previously shipped a React/TypeScript + Tauri build. That frontend and the legacy Electron reference implementation have been removed; releases are now built from the Rust sources only.
 
 ---
 
